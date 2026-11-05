@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.roundtable/
+lite/runs/
+lite/work/
+plus/runs/
+pro/debates/
+pro/.host/
+exports/
+.env
+.env.*
+*.pem
+*.key

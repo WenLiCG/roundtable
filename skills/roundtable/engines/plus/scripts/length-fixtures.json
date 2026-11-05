@@ -1,0 +1,152 @@
+[
+  {
+    "text": "## 标题\n\n**你好**，world 123! [链接](https://example.com/hidden)",
+    "mixed": 10,
+    "characters": 16,
+    "words": 2
+  },
+  {
+    "text": "```python\nx = 12\n```",
+    "mixed": 3,
+    "characters": 4,
+    "words": 2
+  },
+  {
+    "text": "$x + 2$ 😀 👩‍💻 é",
+    "mixed": 7,
+    "characters": 9,
+    "words": 3
+  },
+  {
+    "text": "<details><summary>摘要</summary>正文 &amp; 内容</details>",
+    "mixed": 7,
+    "characters": 7,
+    "words": 0
+  },
+  {
+    "text": "| A | B |\n|---|---|\n| 中 | 12 |",
+    "mixed": 4,
+    "characters": 5,
+    "words": 3
+  },
+  {
+    "text": "a | b",
+    "mixed": 3,
+    "characters": 3,
+    "words": 2
+  },
+  {
+    "text": "`a*b`",
+    "mixed": 3,
+    "characters": 3,
+    "words": 2
+  },
+  {
+    "text": "`<tag>`",
+    "mixed": 3,
+    "characters": 5,
+    "words": 1
+  },
+  {
+    "text": "`[x](https://a)`",
+    "mixed": 10,
+    "characters": 14,
+    "words": 3
+  },
+  {
+    "text": "<https://a>",
+    "mixed": 5,
+    "characters": 9,
+    "words": 2
+  },
+  {
+    "text": "```txt\n&amp; <tag> a*b\n```",
+    "mixed": 9,
+    "characters": 13,
+    "words": 4
+  },
+  {
+    "text": "``a`b``",
+    "mixed": 3,
+    "characters": 3,
+    "words": 2
+  },
+  {
+    "text": "$x*y$",
+    "mixed": 3,
+    "characters": 3,
+    "words": 2
+  },
+  {
+    "text": "$a<b>c$",
+    "mixed": 5,
+    "characters": 5,
+    "words": 3
+  },
+  {
+    "text": "\\(x*y\\)",
+    "mixed": 3,
+    "characters": 3,
+    "words": 2
+  },
+  {
+    "text": "\\[a<b>c\\]",
+    "mixed": 5,
+    "characters": 5,
+    "words": 3
+  },
+  {
+    "text": "$$\nx*y\na<b>c\n$$",
+    "mixed": 8,
+    "characters": 8,
+    "words": 5
+  },
+  {
+    "text": "\\[\nx*y\na<b>c\n\\]",
+    "mixed": 8,
+    "characters": 8,
+    "words": 5
+  },
+  {
+    "text": "`$x*y$`",
+    "mixed": 5,
+    "characters": 5,
+    "words": 2
+  },
+  {
+    "text": "```tex\n\\(x*y\\) $a<b>c$\n```",
+    "mixed": 14,
+    "characters": 14,
+    "words": 5
+  },
+  {
+    "text": "cost $5",
+    "mixed": 3,
+    "characters": 6,
+    "words": 2
+  },
+  {
+    "text": "cost $5 and $10",
+    "mixed": 6,
+    "characters": 12,
+    "words": 4
+  },
+  {
+    "text": "\\$5",
+    "mixed": 2,
+    "characters": 2,
+    "words": 1
+  },
+  {
+    "text": "$x$ $$y$$",
+    "mixed": 2,
+    "characters": 2,
+    "words": 2
+  },
+  {
+    "text": "cost $5 and $10; $x*y$",
+    "mixed": 10,
+    "characters": 16,
+    "words": 6
+  }
+]

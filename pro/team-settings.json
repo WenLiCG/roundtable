@@ -1,0 +1,61 @@
+{
+  "version": 5,
+  "agent_id": "roundtable",
+  "display_name": "Roundtable · Pro 模式",
+  "mode": "debate",
+  "language": "zh-CN",
+  "lead_model": "openai/gpt-6.1-sol",
+  "discussion": {
+    "skill": "roundtable",
+    "seats": {
+      "A": "anthropic/claude-sonnet-5-5",
+      "B": "openai/gpt-6.1-sol",
+      "C": "deepseek/deepseek-flash"
+    },
+    "judge": "anthropic/claude-opus-5-5",
+    "review_model": "deepseek/deepseek-v4-pro",
+    "max_debate_rounds": 2,
+    "max_judge_returns": 1,
+    "retrieval_limits": {
+      "A": {
+        "R0": 15,
+        "debate": 8
+      },
+      "B": {
+        "R0": 15,
+        "debate": 8
+      },
+      "C": {
+        "R0": 10,
+        "debate": 6
+      },
+      "helper": {
+        "R0": 12,
+        "debate": 6
+      },
+      "D": {
+        "R0": 10,
+        "debate": 6
+      },
+      "E": {
+        "R0": 10,
+        "debate": 6
+      },
+      "F": {
+        "R0": 10,
+        "debate": 6
+      }
+    },
+    "time_limits": {
+      "run_deadline_minutes": null,
+      "hang_guard_seconds": 1800
+    },
+    "search": {
+      "native": {},
+      "helper_model": "anthropic/claude-sonnet-5-5"
+    }
+  },
+  "records": {
+    "discussions": "pro/debates/"
+  }
+}

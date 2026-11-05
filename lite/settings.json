@@ -1,0 +1,13 @@
+{
+  "seats": {
+    "A": "anthropic/claude-sonnet-5-5",
+    "B": "openai/gpt-6.1-sol",
+    "C": "deepseek/deepseek-flash"
+  },
+  "rounds": 3,
+  "hang_guard_seconds": 1800,
+  "reference_note": "以下是我找到的一些参考，不一定正确，请基于你的思考给出你认为最佳的答案。",
+  "stance_check": true,
+  "language": "中文",
+  "timezone": "Asia/Shanghai"
+}
