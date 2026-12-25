@@ -12,7 +12,7 @@ import zipfile
 from . import common, tasks
 from .common import UsageError
 
-MANIFEST = ["AGENTS.md", "SOUL.md", "USER.md", "IDENTITY.md", "settings.json",
+MANIFEST = [".gitignore", "README.md", "AGENTS.md", "SOUL.md", "USER.md", "IDENTITY.md", "settings.json",
             "lite/settings.json", "plus/settings.json", "pro/team-settings.json", "skills/roundtable"]
 SKIP_PARTS = ("__pycache__", ".pytest_cache")
 RELEASE_FILE = "skills/roundtable/RELEASE.json"

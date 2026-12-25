@@ -105,6 +105,8 @@ def _nonempty_lines(path):
 
 
 def check_v10(run_dir, run, f):
+    if warning := tasks.fixed_round_warning(run):
+        f.warn(warning, degrade=True)
     s, deliverable = run["settings"], run["deliverable"]
     absp = lambda rel: os.path.join(run_dir, rel)
     T = run["tasks"]
@@ -404,6 +406,8 @@ def run_check(run_dir, judge_input_only=False):
     run_dir, run_id = common.run_paths(run_dir)
     f = Findings()
     run = common.load_run(run_dir, required=False)
+    if judge_input_only and run and (warning := tasks.fixed_round_warning(run)):
+        f.warn(warning, degrade=True)
     if judge_input_only:
         if not run:
             raise common.UsageError("--judge-input-only 只用于 v10 场次；生成材料请用 debate.py judge-input（会自动预检）")

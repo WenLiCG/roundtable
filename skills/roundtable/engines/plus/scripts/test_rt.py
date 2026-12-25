@@ -24,6 +24,14 @@ SETTINGS = {
 
 
 class RoundtableTest(unittest.TestCase):
+    def test_vendor_mentions_boundaries(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("plustest_rt", SKILL / "scripts" / "rt.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.vendor_mentions("用 Scopus 搜索，面向 anthropic 的问题", "Anthropic"), [])
+        self.assertEqual(module.vendor_mentions("我是Codex，比较 Claude 和 Gemini。", "Claude"), ["Codex", "Gemini"])
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.ws = self.tmp / "ws"

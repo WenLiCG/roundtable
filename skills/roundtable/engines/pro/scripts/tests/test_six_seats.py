@@ -46,6 +46,25 @@ class SixSeatsTest(unittest.TestCase):
         log = common.read(os.path.join(run, "log.md"))
         self.assertIn("F", log)
 
+    def test_six_seat_tasks_match_their_templates_and_log(self):
+        run = os.path.join(self.tmp, "debates", "six-roles")
+        tasks.cmd_init(run, "决策", False, models=["D=p/d", "E=p/e", "F=p/f"])
+        path = os.path.join(run, "problem.md")
+        common.write_atomic(path, common.replace_section(common.read(path), "原始问题", "怎么选？"))
+        log = common.read(os.path.join(run, "log.md"))
+        roles = ("建构者", "证伪者", "替代与量化", "落地者", "风险审查者", "用户代言者")
+        for seat, role in zip("ABCDEF", roles):
+            with self.subTest(seat=seat):
+                tasks.cmd_task(run, f"R0-{seat}", {})
+                text = common.read(os.path.join(run, "tasks", f"R0-{seat}.a1.md"))
+                self.assertIn(f"【席位 {seat} · {role}】", text)
+                self.assertIn(f"你的角色：席位 {seat}（{role}）", text)
+                self.assertIn(f"{seat} {role}", log)
+                if seat != "C":
+                    self.assertNotIn("替代与量化", text)
+        template = common.read(os.path.join(common.TEMPLATE_DIR, "judge.md"))
+        self.assertNotIn("甲/乙/丙", template)
+
     def test_defaults_and_templates_cover_d_to_f(self):
         limits = common.DEFAULT_SETTINGS["discussion"]["retrieval_limits"]
         self.assertEqual({k: limits[k] for k in "DEF"}, {k: {"R0": 10, "debate": 6} for k in "DEF"})

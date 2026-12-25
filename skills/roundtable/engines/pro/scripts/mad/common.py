@@ -1,5 +1,7 @@
 """公共工具：路径、设置、run.json、日志与文本分节。"""
 import datetime as _dt
+import fcntl
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -81,8 +83,8 @@ def read(path, default=None):
 def write_atomic(path, text):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".tmp-")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
+    with os.fdopen(fd, "wb") as f:
+        f.write(text.encode("utf-8") if isinstance(text, str) else text)
     os.replace(tmp, path)
 
 
@@ -159,9 +161,38 @@ def load_run(run_dir, required=True):
     return json.loads(data)
 
 
+def require_active(run):
+    if run and run.get("status") == "cancelled":
+        raise UsageError("场次已取消，不能继续派发或验收")
+
+
+@contextmanager
+def run_lock(run_dir):
+    with open(os.path.join(run_dir, "run.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def save_run(run_dir, run):
-    run["updated_at"] = now_iso()
-    write_atomic(os.path.join(run_dir, "run.json"), json.dumps(run, ensure_ascii=False, indent=1) + "\n")
+    # 旧快照不能撤销取消或公开映射；读取失败时也不能当作新场次覆盖。
+    with run_lock(run_dir):
+        current = load_run(run_dir, required=False)
+        if current is None and os.path.exists(os.path.join(run_dir, "run.json")):
+            raise UsageError("无法读取已有的 run.json，拒绝覆盖")
+        require_active(current)
+        if current and current.get("mapping_revealed") and (
+                not run.get("mapping_revealed") or run.get("mapping") != current.get("mapping")):
+            raise UsageError("匿名映射已公开，不能撤销或更改")
+        # 同秒内可能有多次派发和故障登记；旧场次首次写入前按第 0 版计。
+        if run.get("revision", 0) != (current or {}).get("revision", 0):
+            raise UsageError("场次已变化，拒绝覆盖；请重新读取场次并核对回执")
+        save_locked(run_dir, run)
+
+
+def save_locked(run_dir, run):
+    stamp = {"updated_at": now_iso(), "revision": run.get("revision", 0) + 1}
+    write_atomic(os.path.join(run_dir, "run.json"), json.dumps({**run, **stamp}, ensure_ascii=False, indent=1) + "\n")
+    run.update(stamp)
 
 
 def problem_path(run_dir, run):
@@ -195,8 +226,17 @@ def heading_name(line):
 def _heading_spans(text):
     """[(标题名, 标题行起点, 正文起点, 本节终点)]，只看二级标题。"""
     spans, pos, cur = [], 0, None
+    fence = None
     for line in text.splitlines(keepends=True):
-        if line.startswith("## "):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)", line)
+        if marker:
+            ticks, rest = marker.groups()
+            if fence is None:
+                if ticks[0] != "`" or "`" not in rest:
+                    fence = ticks
+            elif ticks.startswith(fence) and not rest.strip():
+                fence = None
+        elif fence is None and line.startswith("## "):
             if cur:
                 spans.append((cur[0], cur[1], cur[2], pos))
             cur = (heading_name(line.rstrip("\r\n")), pos, pos + len(line))

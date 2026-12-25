@@ -3,7 +3,7 @@
 
   python3 -I skills/roundtable/engines/pro/scripts/debate.py <命令> …
 
-场次：init  max-rounds  stage  note  problem-version  status
+场次：init  max-rounds  stage  note  problem-version  status  cancel
 任务：task  dispatched  accept  failed  freeze
 核验：quotes
 裁决：judge-input  verdict  fix  reveal
@@ -87,6 +87,10 @@ def main(argv=None):
     a.add_argument("task_id")
     a.add_argument("--kind", required=True, choices=list(tasks.FAIL_KINDS))
     a.add_argument("--reason", required=True)
+
+    a = sub.add_parser("cancel", help="取消本场后续派发和验收；在途成员需由宿主停止")
+    a.add_argument("run")
+    a.add_argument("--reason", default="用户取消")
 
     a = sub.add_parser("freeze", help="冻结第 n 轮辩论的输入（--cancel 撤销还没派发的一轮）")
     a.add_argument("run")
@@ -184,6 +188,8 @@ def main(argv=None):
             return code
         elif c == "failed":
             print(tasks.cmd_failed(args.run, args.task_id, args.kind, args.reason))
+        elif c == "cancel":
+            print(tasks.cmd_cancel(args.run, args.reason))
         elif c == "freeze":
             lite = [x.strip() for x in args.lite.split(",") if x.strip()]
             print(tasks.cmd_freeze(args.run, args.n, args.disputes, lite, args.pack, args.force, args.cancel))

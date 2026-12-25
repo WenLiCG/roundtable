@@ -27,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +38,7 @@ sys.path.insert(0, str(SCRIPT.parent))
 sys.path.insert(1, str(SCRIPT.parents[3] / "scripts"))  # skills/roundtable/scripts：三种模式共用的话题设置
 import length_policy as length
 import topic_selection
+import run_state
 SKILL_DIR = SCRIPT.parents[1]   # skills/roundtable/engines/lite
 WORKSPACE = SCRIPT.parents[5]   # 智能体工作区根目录：话题设置与相对路径的基准
 DATA = WORKSPACE / "lite"       # Lite 模式的默认设置与记录
@@ -47,7 +49,7 @@ WORK = DATA / "work"
 NODE_BIN = Path.home() / ".openclaw" / "tools" / "node" / "bin"
 INBOUND = Path.home() / ".openclaw" / "media" / "inbound"
 
-SESSION_KEY_RE = re.compile(r"^agent:[a-z0-9][a-z0-9-]*:[A-Za-z0-9:._-]+$")
+SESSION_KEY_RE = topic_selection.SESSION_KEY_RE
 H2_RE = re.compile(r"^##(?!#)\s*(.+?)\s*[:：]?\s*$")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 MEDIA_RE = re.compile(r"media://inbound/([^\s\"'\])]+)")
@@ -108,7 +110,39 @@ def load_run(run: Path) -> dict:
     return json.loads(read(run / "run.json"))
 
 
+class _Cancelled(Exception):
+    """The worker must exit without progress, failure or delivery messages."""
+
+
+_stop_requested = False
+
+
+def _check_cancel(run: Path) -> None:
+    if _stop_requested or load_run(run).get("status") == "cancelled":
+        raise _Cancelled
+
+
 def save_run(run: Path, data: dict) -> None:
+    # A short state lock, distinct from worker/delivery locks: cancellation
+    # never waits on a model or gateway, and a stale writer cannot undo it.
+    with (run / "state.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (run / "run.json").exists():
+            _check_cancel(run)
+        _write_locked(run, data)
+
+
+def _cancel_run(run: Path) -> dict:
+    with (run / "state.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load_run(run)
+        if data.get("status") in ("created", "pending", "running"):
+            data.update(status="cancelled", generation_status="cancelled", finished_at=now_utc())
+            _write_locked(run, data)
+        return data
+
+
+def _write_locked(run: Path, data: dict) -> None:
     data["updated_at"] = now_utc()
     tmp = run / "run.json.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
@@ -141,20 +175,29 @@ def child_env() -> dict:
 def call_model(model: str, prompt: Path, timeout: int) -> dict:
     """调用一次模型，返回 {ok, text, model, seconds, error}。"""
     WORK.mkdir(parents=True, exist_ok=True)
-    cmd = [openclaw_bin(), "agent", "exec", "--model", model, "--json", "--timeout", str(timeout),
-           "--cwd", str(WORK), "--message-file", str(prompt)]
+    binary = openclaw_bin()
+    cwd = Path(tempfile.mkdtemp(prefix=f"{prompt.parent.parent.name}-{prompt.stem}-", dir=WORK))
+    cmd = [binary, "agent", "exec", "--model", model, "--json", "--timeout", str(timeout),
+           "--cwd", str(cwd), "--message-file", str(prompt)]
     started = time.monotonic()
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 300, cwd=WORK, env=child_env())
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 300, cwd=cwd, env=child_env())
     except subprocess.TimeoutExpired:
         return {"ok": False, "text": "", "model": None, "seconds": round(time.monotonic() - started),
-                "error": f"{timeout} 秒内没有结束"}
+                "error": f"{timeout} 秒内没有结束，调用结果不明"}
+    finally:
+        try:
+            cwd.rmdir()  # Preserve non-empty directories for investigation.
+        except OSError:
+            pass
     seconds = round(time.monotonic() - started)
     try:
         envelope = json.loads(proc.stdout) if proc.stdout.strip() else {}
     except json.JSONDecodeError:
         envelope = {}
-    text = (envelope.get("final") or "").strip()
+    if not isinstance(envelope, dict):
+        envelope = {}
+    text = envelope["final"].strip() if isinstance(envelope.get("final"), str) else ""
     actual = f"{envelope['provider']}/{envelope['model']}" if envelope.get("provider") and envelope.get("model") else None
     if proc.returncode == 0 and envelope.get("ok") is True and text:
         return {"ok": True, "text": text, "model": actual, "seconds": seconds, "error": None}
@@ -167,10 +210,15 @@ def call_model(model: str, prompt: Path, timeout: int) -> dict:
 
 
 def ask_seat(model: str, prompt: Path, timeout: int) -> dict:
-    """失败或空回复时重试一次。"""
+    """Only a trusted pre-dispatch failure can authorize a second attempt."""
+    run = prompt.parent.parent
+    if (run / "run.json").is_file():
+        _check_cancel(run)
     first = call_model(model, prompt, timeout)
-    if first["ok"]:
+    if first["ok"] or first.get("definitely_not_sent") is not True:
         return {**first, "attempts": 1}
+    if (run / "run.json").is_file():
+        _check_cancel(run)
     retry = call_model(model, prompt, timeout)
     return {**retry, "attempts": 2, "error": None if retry["ok"] else (retry["error"] or first["error"])}
 
@@ -376,6 +424,7 @@ def run_jobs(run: Path, data: dict, jobs: dict[str, Path], record) -> None:
                 result = future.result()
             except Exception as exc:  # 单个线程出意外，不拖垮整场
                 result = {"ok": False, "text": "", "model": None, "seconds": 0, "attempts": 1, "error": f"脚本错误：{exc}"}
+            _check_cancel(run)
             record(seat, result)
             save_run(run, data)
 
@@ -386,8 +435,11 @@ def run_round(run: Path, data: dict, n: int) -> None:
     state = data["state"].setdefault(str(n), {})
     jobs = {}
     for seat in seats:
-        if state.get(seat, {}).get("ok") and answer_file(run, n, seat).exists():
-            continue  # 续跑时，已完成的不重跑
+        if seat in state:
+            # Even a failed response can represent a billed request.
+            if state[seat].get("ok") and not answer_file(run, n, seat).is_file():
+                raise RuntimeError(f"第{n}轮 {seat} 已完成的答案文件缺失，不重新调用")
+            continue
         values = {"QUESTION": question, "LANG": data["language"], "ROUND": str(n), "ROUNDS": str(data["rounds"])}
         refs: list[str] = []
         if n == 1:
@@ -808,12 +860,35 @@ def round_marks(data: dict, n: int) -> str:
 
 
 def run_all(run: Path) -> dict:
+    with (run / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("本场已有执行进程，不重复运行")
+            return load_run(run)
+        try:
+            return _run_all(run)
+        except _Cancelled:
+            return _cancel_run(run)
+
+
+def _run_all(run: Path) -> dict:
     data = load_run(run)
-    if data.get("status") == "done":
-        print(f"场次 {data['id']} 已经完成")
+    if data.get("status") in ("done", "failed", "cancelled"):
+        print(describe(run, data))
+        return data
+    # Both answer and stance requests are written before submission. A crash
+    # in that window leaves no evidence that replay would be safe.
+    if (any(not st.get("ok") and not st.get("finished_at")
+            for row in data["state"].values() for st in row.values())
+            or any(not st.get("done") for st in data["stance"].values())):
+        data.update(status="failed", generation_status="unknown", finished_at=now_utc(),
+                    error="上次调用结果不明，请先核对宿主回执；未重新调用模型")
+        save_run(run, data)
+        print(describe(run, data))
         return data
     key = data.get("session_key")
-    data["status"] = "running"
+    data.update(status="running", generation_status="running", runner_pid=os.getpid())
     save_run(run, data)
     try:
         total = data["rounds"]
@@ -822,7 +897,9 @@ def run_all(run: Path) -> dict:
                 log(run, f"只剩 {len(active_seats(data, n))} 位，不再互看")
                 break
             started = time.monotonic()
+            _check_cancel(run)
             run_round(run, data, n)
+            _check_cancel(run)
             more = n < total and len(active_seats(data, n + 1)) >= 2
             nxt = (f"开始第 {n + 1} 轮" if more
                    else "正在请各方互相表态" if data.get("stance_check", True) and len(final_rounds(data)) >= 2
@@ -834,22 +911,29 @@ def run_all(run: Path) -> dict:
                 break
         if not final_rounds(data):
             raise RuntimeError("所有讨论者第 1 轮都没有完成")
+        _check_cancel(run)
         run_stance(run, data)
+        _check_cancel(run)
         report = build_report(run, data)
         data.update(status="done", generation_status="done", finished_at=now_utc())
         delivery = data.setdefault("delivery", {"status": "pending" if key else "not_required", "parts": []})
         delivery["parts"] = [{"index": i, "text": text, "status": "pending"} for i, text in enumerate(delivery_parts(report))] if key else []
         save_run(run, data)
-        log(run, "完成")
-        if key and not deliver_saved(run, data):
-            log(run, "结果没能贴回对话，见 reply.md")
+    except _Cancelled:
+        raise
     except Exception as exc:
-        data.update(status="failed", error=str(exc)[:300], finished_at=now_utc())
+        _check_cancel(run)
+        data.update(status="failed", generation_status="failed", error=str(exc)[:300], finished_at=now_utc())
         save_run(run, data)
         log(run, f"出错：{exc}")
         if key:
+            _check_cancel(run)
             inject_message(key, f"Roundtable Lite 没能完成：{exc}。记录在 `{RUNS.relative_to(WORKSPACE)}/{data['id']}/`。")
         raise
+    log(run, "完成")
+    _check_cancel(run)
+    if key and not deliver_saved(run, data):
+        log(run, "结果没能贴回对话，见 reply.md")
     return data
 
 
@@ -870,8 +954,15 @@ def launch(run: Path) -> None:
                                f"--working-directory={WORKSPACE}", *env, *cmd], capture_output=True, text=True)
         if proc.returncode == 0:
             return
-        data["unit"] = None
-        save_run(run, data)
+        # An unsuccessful launcher receipt can arrive after the service has
+        # started. Never overwrite that worker's progress with stale state.
+        with (run / "state.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = load_run(run)
+            if data.get("status") != "created":
+                return
+            data["unit"] = None
+            _write_locked(run, data)
     with (run / "log.txt").open("a", encoding="utf-8") as fh:
         child = subprocess.Popen(cmd, cwd=WORKSPACE, stdout=fh, stderr=fh, stdin=subprocess.DEVNULL,
                                  start_new_session=True, env=child_env())
@@ -889,13 +980,7 @@ def all_runs() -> list[tuple[Path, dict]]:
 
 
 def is_alive(run: Path, data: dict) -> bool:
-    if data.get("unit"):
-        return subprocess.run(["systemctl", "--user", "is-active", "--quiet", data["unit"]]).returncode == 0
-    try:
-        os.kill(int(read(run / "pid")), 0)
-        return True
-    except (OSError, ValueError):
-        return False
+    return run_state.lite_alive(run, data)
 
 
 def describe(run: Path, data: dict) -> str:
@@ -920,8 +1005,8 @@ def describe(run: Path, data: dict) -> str:
 
 
 def cmd_start(a) -> None:
-    key = a.session_key.strip()
-    if not SESSION_KEY_RE.match(key):
+    key = a.session_key
+    if not SESSION_KEY_RE.fullmatch(key):
         die(f"session key 格式不对：{key}")
     busy = [d["id"] for r, d in all_runs()
             if d.get("session_key") == key and d.get("status") in ("created", "running") and is_alive(r, d)]
@@ -954,7 +1039,18 @@ def cmd_ask(a) -> None:
 
 
 def cmd_run(a) -> None:
-    run_all(Path(a.run).resolve())
+    global _stop_requested
+
+    def request_stop(signum, frame):
+        global _stop_requested
+        _stop_requested = True
+
+    previous = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        run_all(Path(a.run).resolve())
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        _stop_requested = False
 
 
 def cmd_status(a) -> None:
@@ -976,18 +1072,28 @@ def cmd_cancel(a) -> None:
     if not targets:
         print("这个对话里没有正在进行的 Roundtable Lite。")
         return
-    for run, data in targets:
-        if data.get("unit"):
-            subprocess.run(["systemctl", "--user", "stop", data["unit"]], capture_output=True)
-        else:
-            try:
-                os.killpg(int(read(run / "pid")), signal.SIGTERM)
-            except (OSError, ValueError):
-                pass
-        data = load_run(run)
-        data.update(status="cancelled", finished_at=now_utc())
-        save_run(run, data)
-    print("已停止：" + "、".join(d["id"] for _, d in targets))
+    stopped = []
+    for run, _ in targets:
+        data = _cancel_run(run)  # Persist before signalling, including on unit stop failure.
+        if data.get("status") != "cancelled":
+            continue
+        stopped.append(run.name)
+        try:
+            if data.get("unit") == f"rtl-{run.name}":
+                subprocess.run(["systemctl", "--user", "stop", "--", data["unit"]], capture_output=True, timeout=30)
+            elif (run / "pid").is_file():
+                pid = int(read(run / "pid"))
+                # A stale PID is not authority to kill an unrelated process group.
+                if pid > 1 and os.getpgid(pid) == pid:
+                    argv = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                    if argv[-3:] == [os.fsencode(SCRIPT), b"run", os.fsencode(run)]:
+                        os.killpg(pid, signal.SIGTERM)
+        except (OSError, ValueError, OverflowError, subprocess.TimeoutExpired):
+            pass  # The worker also checks the durable cancellation marker.
+    if stopped:
+        print("已停止：" + "、".join(stopped) + "。在途调用是否已结束需以宿主回执为准。")
+    else:
+        print("场次已结束。")
 
 
 def main(argv=None) -> None:

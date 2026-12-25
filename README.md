@@ -1,6 +1,29 @@
 # Roundtable · 多 AI 圆桌讨论
 
-面向 OpenClaw 的多模型讨论技能，统一提供 **Lite / Plus / Pro** 三种模式，支持 **2–6 个讨论模型、1–5 轮讨论**。默认中文交付。
+一套讨论核心，多个 Agent 入口。Lite 收集独立意见，Plus 多轮匿名互审，Pro 再对冻结材料做核验、裁判和异厂商复查。支持 2–6 席、1–5 轮。默认中文。**共享的是代码和判定标准，不是对话、授权或自动付费权限。**
+
+## 选择入口
+
+| 使用环境 | 接入说明 |
+|---|---|
+| OpenClaw，需要跟随共享核心升级 | [共享版专用工作区](hosts/openclaw/README.md)，一次性切换工作区到 `hosts/openclaw/` |
+| Hermes Agent | [技能、独立 profile 与 Desktop](hosts/hermes/README.md) |
+| 其他 Agent、自动化或本地终端 | [CLI](hosts/generic/README.md) · [MCP stdio（只建场和查询）](hosts/generic/MCP.md) · [Python 调用](docs/shared-core.md) |
+| 已使用 OpenClaw 原生工作区及控件 | 原有命令、存档和 `sessions_spawn` 保留，见下文，不自动迁移 |
+
+共享入口在同一受信 Linux 用户下共用版本。需要 Python 3.11+；真实执行另需用户级 systemd、bubblewrap、模型 CLI 及本人订阅许可。从核实过的**完整仓库**根目录运行：
+
+```sh
+python3 -IB manage.py update   # 从当前本地源码安装，非跟踪远端 main
+python3 -IB manage.py status
+printf '%s' '两种样品包装怎么选？' | python3 -IB hosts/generic/entry.py --client demo plan --mode lite
+```
+
+`plan` 只生成提案，不调用模型。一次 `update` 切换所有共享入口的**新场次**，旧场次固定原版。回退用 `python3 -IB manage.py rollback`。详见[架构与验收](docs/shared-core.md)、[版本管理](docs/releases.md)。不要把开发目录、技能文件或 `current` 手动覆盖到正在运行的工作区。
+
+## OpenClaw 旧版原生工作区
+
+下文描述兼容入口，不是共享版安装步骤。原生 Lite 可以追加表态，原生 Pro 含检索；共享版 Lite 不追加投票，Pro 仅用事先核对过的材料。旧包不含共享核心安装器。
 
 ## 三种模式
 
@@ -89,7 +112,9 @@ python3 -I skills/roundtable/engines/lite/scripts/rtl.py ask "你的问题"
 
 
 
-# 一些审查建议,还未确认和更新,需在下一次更新中考虑
+# 附录：历史审查记录
+
+> 下文保留原版本的检查记录和旧行号，不表示当前测试结果，也不是 Hermes 的安装说明。请以当前源码及回归测试为准。
 
 ## 审查结论：核心协议设计扎实，需优先修复跨引擎合并与解析边界上的 4 项 P1 缺陷
 

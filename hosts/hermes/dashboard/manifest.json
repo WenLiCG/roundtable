@@ -1,0 +1,7 @@
+{
+  "name": "roundtable",
+  "label": "圆桌 · Roundtable",
+  "version": "1.0.0",
+  "tab": { "path": "/roundtable", "hidden": true },
+  "api": "plugin_api.py"
+}
