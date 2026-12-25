@@ -33,7 +33,8 @@ R1_SECTIONS = ["结论", "完整回答", "关键依据", "不确定与前提"]
 REVISE_SECTIONS = ["对其他答案的意见", "修改记录", "结论", "完整回答", "关键依据", "不确定与前提", "仍存在的分歧"]
 # 这些小节只给主持整理用，不在终稿里展示：「仍存在的分歧」针对的是别人上一轮的版本，放进终稿会过时。
 PROCESS_SECTIONS = {"压缩声明", "对其他答案的意见", "修改记录", "仍存在的分歧"}
-VENDOR_RE = re.compile(r"claude|anthropic|chatgpt|openai|gpt-?\d|deepseek|sonnet|opus|gemini|深度求索", re.I)
+VENDOR_RE = re.compile(
+    r"(?<![A-Za-z])(?:claude|anthropic|chatgpt|openai|gpt-?\d*|codex|deepseek|sonnet|opus|haiku|gemini|qwen|kimi|grok)(?![A-Za-z])|深度求索", re.I)
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 H2_RE = re.compile(r"^##(?!#)\s*(.+?)\s*[:：]?\s*$")
 EXIT_PENDING = 3

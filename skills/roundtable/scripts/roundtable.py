@@ -10,6 +10,7 @@
 """
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -18,6 +19,7 @@ SKILL_DIR = SCRIPT.parents[1]   # skills/roundtable
 WORKSPACE = SCRIPT.parents[3]   # 智能体工作区根目录
 sys.path.insert(0, str(SCRIPT.parent))
 import topic_selection as topic  # noqa: E402
+import run_state  # noqa: E402
 
 MODE_FILES = {m: f"skills/roundtable/engines/{m}/MODE.md" for m in topic.MODES}
 RUN_ROOTS = {"lite": "lite/runs", "plus": "plus/runs", "pro": "pro/debates"}
@@ -49,14 +51,9 @@ def runs(session_key=None):
                 data = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if session_key and data.get("session_key") != session_key:
+            if not isinstance(data, dict) or (session_key and data.get("session_key") != session_key):
                 continue
-            if mode == "lite":
-                finished = data.get("status") not in ("created", "pending", "running")
-            elif mode == "plus":
-                finished = bool(data.get("finished_at"))
-            else:
-                finished = (d / "final.md").is_file()
+            finished = run_state.finished(mode, d, data)
             out.append({"mode": mode, "path": f"{rel}/{d.name}", "finished": finished})
     return sorted(out, key=lambda r: r["path"].rsplit("/", 1)[1], reverse=True)
 
@@ -81,7 +78,7 @@ def cmd_route(a):
         "unfinished_runs": [r for r in mine if not r["finished"]],
     }
     if mode == "lite":
-        out["command"] = LITE_START.format(key=a.session_key)
+        out["command"] = LITE_START.format(key=shlex.quote(a.session_key))
     print(json.dumps(out, ensure_ascii=False, indent=1))
     return 0
 

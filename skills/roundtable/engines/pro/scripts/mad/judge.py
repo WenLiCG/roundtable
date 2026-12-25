@@ -89,7 +89,7 @@ def _ids_after(cells, word, prefix):
     """某一栏以 word 开头（如“支持 E1,E3”）时，返回其中的编号集合；没有这一栏返回 None。"""
     for c in cells:
         if c.startswith(word):
-            return set(re.findall(rf"(?<![A-Za-z0-9]){prefix}\d+[a-z]?(?![0-9A-Za-z])", c[len(word):]))
+            return set(re.findall(rf"(?<![A-Za-z0-9-]){prefix}\d+[a-z]?(?![0-9A-Za-z])", c[len(word):]))
     return None
 
 
@@ -395,7 +395,7 @@ def scan_judge_input(run_dir, run, deliverable, expected_drafts=None):
         frozen = common.read(os.path.join(jdir, "ledger.md"), "") or ""
         for kid, row in coverage.coverage(run_dir, frozen).items():
             if not row["complete"]:
-                out.append(("WARN", f"{kid} 材料覆盖不足：支持 {','.join(row['support']) or '无'}；关键反对缺失 {','.join(row['missing']) or '无'}；缺材料不得获得支持档位"))
+                out.append(("WARN", f"{kid} 材料覆盖不足：支持 {','.join(row['valid_support']) or '无'}；关键反对缺失 {','.join(row['missing']) or '无'}；缺材料不得获得支持档位"))
     if run and run.get("run_id"):  # v10 场次：台账一致性和来源快照
         ledger = common.read(os.path.join(jdir, "ledger.md"), "") or ""
         out += [("WARN", msg) for msg in lint_ledger(ledger)]
@@ -413,6 +413,7 @@ def cmd_judge_input(run_dir, sources=(), reshuffle=False, seed=None, redact=(), 
     from . import tasks
     run_dir, run_id = common.run_paths(run_dir)
     run = common.load_run(run_dir)
+    common.require_active(run)
     if run.get("mapping_revealed"):
         raise UsageError("匿名映射已公开，不能再生成裁判材料")
     pending = [f"{tid}#{a['n']}" for tid, a in tasks.pending_tasks(run, r"R\d+-[A-Z]|FINAL-[A-Z]|VERIFY-\d+|HELPER-.+")]
@@ -524,6 +525,8 @@ def cmd_judge_input(run_dir, sources=(), reshuffle=False, seed=None, redact=(), 
                    f"职责名隐去 {stats.get('roles', 0)} 处")
     expected = len(states) if run["deliverable"] else None
     findings = scan_judge_input(run_dir, run, run["deliverable"], expected)
+    if warning := tasks.fixed_round_warning(run):
+        findings.append(("WARN", warning))
     if unmapped:
         findings.insert(0, ("FAIL", "这些席位编号在台账里没有对应行，先补进台账（不计权的也要入账并标 D 或未核验）："
                             + "、".join(sorted(unmapped))))
@@ -798,9 +801,15 @@ def compute_verdict(run_dir, run):
     material_coverage = coverage.coverage(run_dir, frozen)
     material_claims = json.loads(json.dumps(data["claims"]))
     for c in material_claims:
-        if c["id"] in material_coverage and not material_coverage[c["id"]]["complete"]:
-            c["support"], c["counter"] = "无", "无"
-            c["universal_counterexample"] = False
+        row = material_coverage.get(c["id"])
+        if row and (not row["support_covered"] or not row["opposition_covered"]):
+            # 反证强度相对于原支持度；不能先清空支持，再把较弱的反证算成推翻。
+            # 只能凭本条裁判实际引用且有快照的关键反证保留推翻。
+            cited_counter = set(c.get("evidence", [])).intersection(row["critical_opposition"], row["covered"])
+            refuted = c["universal_counterexample"] or TABLE[c["support"]][c["counter"]] == "推翻"
+            if not (cited_counter and refuted):
+                c["support"], c["counter"] = "无", "无"
+                c["universal_counterexample"] = False
     labels, notes = compute_labels(material_claims)
     claims_out, mismatch = [], []
     for c in data["claims"]:
@@ -854,6 +863,7 @@ def compute_verdict(run_dir, run):
 def cmd_verdict(run_dir):
     run_dir, _ = common.run_paths(run_dir)
     run = common.load_run(run_dir)
+    common.require_active(run)
     result = compute_verdict(run_dir, run)
     result["computed_at"] = common.now_iso()
     common.write_atomic(os.path.join(run_dir, "verify", "verdict.json"), json.dumps(result, ensure_ascii=False, indent=1) + "\n")
@@ -893,6 +903,7 @@ def cmd_reveal(run_dir):
     from . import tasks
     run_dir, run_id = common.run_paths(run_dir)
     run = common.load_run(run_dir)
+    common.require_active(run)
     if tasks.pending_tasks(run, "JUDGE"):
         raise UsageError("还有未结束的裁判任务，裁决全部结束后再公开映射")
     v = run.get("verdict")
@@ -909,9 +920,14 @@ def cmd_reveal(run_dir):
     body = "\n".join(f"- 方案{o} = 席位 {s}（{seats.get(s)}）"
                      for s, o in sorted(mapping.items(), key=lambda x: common.OPTION_NAMES.index(x[1])))
     path = os.path.join(run_dir, "log.md")
-    common.write_atomic(path, common.replace_section(common.read(path, ""), "匿名映射", body))
-    run["mapping"], run["mapping_revealed"] = mapping, True
-    common.save_run(run_dir, run)
+    with common.run_lock(run_dir):
+        if common.load_run(run_dir) != run:
+            raise UsageError("场次已变化，未公开匿名映射")
+        # 先封存映射；日志写失败时只能用同一份映射重试，不能重开匿名裁判。
+        if not run.get("mapping_revealed"):
+            run["mapping"], run["mapping_revealed"] = mapping, True
+            common.save_locked(run_dir, run)
+        common.write_atomic(path, common.replace_section(common.read(path, ""), "匿名映射", body))
     try:
         os.remove(host_map_path(run_id))
     except OSError:

@@ -70,6 +70,29 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(out["roles"], {"judge": "openai/gpt-6.1-sol", "review": "deepseek/deepseek-v4-pro"})
         self.assertEqual(out["read"], "skills/roundtable/engines/pro/MODE.md")
 
+    def test_terminal_and_exited_runs_are_not_unfinished(self):
+        self.run_json("plus/runs/20261029-1000-stop", status="cancelled")
+        self.run_json("pro/debates/20261029-1030-stop", status="cancelled")
+        self.run_json("pro/debates/20261029-1031-fail", status="failed")
+        self.run_json("pro/debates/20261029-1032-end", finished_at="done")
+        run = self.run_json("lite/runs/20261029-1100-exit", status="running")
+        (run / "pid").write_text("2147483647")
+        out = self.route()
+        self.assertTrue(out["latest_run"]["finished"])
+        self.assertEqual(out["unfinished_runs"], [])
+        self.assertEqual(json.loads((run / "run.json").read_text())["status"], "running")
+
+    def test_running_lite_process_is_not_closed(self):
+        import os
+        run = self.run_json("lite/runs/20261029-1100-live", status="running")
+        (run / "pid").write_text(str(os.getpid()))
+        self.assertFalse(self.route()["latest_run"]["finished"])
+
+    def test_lite_status_accepts_inline_pid_field(self):
+        import os
+        self.run_json("lite/runs/20261029-1110-live", status="running", pid=os.getpid())
+        self.assertFalse(self.route()["latest_run"]["finished"])
+
     def test_latest_and_unfinished_runs_across_modes(self):
         self.run_json("plus/runs/20261029-1000-old", created="x")
         self.run_json("lite/runs/20261029-1100-new", status="done")
@@ -79,6 +102,14 @@ class RouteTest(unittest.TestCase):
         out = self.route()
         self.assertEqual(out["latest_run"], {"mode": "lite", "path": "lite/runs/20261029-1100-new", "finished": True})
         self.assertEqual(out["unfinished_runs"], [{"mode": "plus", "path": "plus/runs/20261029-1000-old", "finished": False}])
+
+    def test_route_rejects_invalid_session_before_building_command(self):
+        for suffix in (';echo', ' space', '$(id)', '`id`', '/', '\n', 'x' * 512, ''):
+            with self.subTest(suffix=suffix):
+                out = self.route('--mode', 'lite', key='agent:roundtable:' + suffix, code=2)
+                self.assertIn('error', out)
+                self.assertNotIn('command', out)
+        self.assertIn('error', self.route('--mode', 'pro', key='', code=2))
 
     def test_bad_key_or_corrupt_topic_is_an_error(self):
         self.assertIn("error", self.route(key="agent:roundtable-plus:main", code=2))

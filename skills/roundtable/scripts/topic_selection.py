@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 AGENT_ID = "roundtable"
+SESSION_KEY_RE = re.compile(r"^agent:[a-z0-9][a-z0-9-]*:[A-Za-z0-9:._-]+$")
 MODES = ("lite", "plus", "pro")
 MODE_NAMES = {"lite": "Lite", "plus": "Plus", "pro": "Pro"}
 SEAT_LETTERS = "ABCDEF"
@@ -56,20 +57,21 @@ def validate_roles(roles):
 
 
 def selection_path(workspace, session_key, agent_id=AGENT_ID):
-    if not isinstance(session_key, str) or not session_key.startswith(f"agent:{agent_id}:") or len(session_key) > 512:
+    if (not isinstance(session_key, str) or len(session_key) > 512
+            or not session_key.startswith(f"agent:{agent_id}:") or not SESSION_KEY_RE.fullmatch(session_key)):
         raise ValueError("话题与 Roundtable 入口不匹配")
     return Path(workspace) / ".roundtable" / (hashlib.sha256(session_key.encode()).hexdigest() + ".json")
 
 
 def load_selection(workspace, agent_id, session_key):
     """读取本话题的下拉框设置；没有会话键或没有记录时返回 None，记录损坏时报错而不是静默用默认。"""
-    if not session_key:
+    if session_key is None:
         return None
     path = selection_path(workspace, session_key, agent_id)
     if not path.exists():
         return None
     value = json.loads(path.read_text(encoding="utf-8"))
-    if value.get("schema") != SCHEMA or value.get("session_key") != session_key or value.get("agent_id") != agent_id:
+    if not isinstance(value, dict) or value.get("schema") != SCHEMA or value.get("session_key") != session_key or value.get("agent_id") != agent_id:
         raise ValueError("话题设置身份或版本无效")
     if type(value.get("revision")) is not int or value["revision"] < 1:
         raise ValueError("话题设置 revision 无效")
