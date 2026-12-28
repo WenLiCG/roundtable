@@ -1,4 +1,5 @@
 """discuss.py 与 seats/ 的端到端测试：用假的 CLI 按各家的真实输出格式应答，不联网、不调用模型。"""
+import fcntl
 import importlib.util
 import json
 import os
@@ -19,7 +20,7 @@ NOISE = shutil.ignore_patterns("__pycache__", "runs", "work", "debates", ".git",
 
 # 一个文件扮演所有 CLI：按程序名决定输出格式，按 FAULTS 决定哪一次调用出什么问题。
 FAKE = r'''#!%(python)s
-import json, os, re, sys, time
+import fcntl, json, os, re, sys, time
 from pathlib import Path
 name, argv = Path(sys.argv[0]).name, sys.argv[1:]
 log = Path(os.environ["CALLS"])
@@ -36,8 +37,11 @@ model = flag("--model") if "--model" in argv else flag("-m")
 seat = re.search(r"讨论者 ([A-F])", prompt); turn = re.search(r"第 (\d) 轮", prompt)
 kind = "stance" if "严格 JSON 数组" in prompt else f"r{turn[1] if turn else 1}"
 who = seat[1] if seat else model
-with log.open("a") as f: f.write(json.dumps({"cli": name, "model": model, "kind": kind, "who": who, "argv": argv, "prompt": prompt, "cwd": os.getcwd(), "cwd_files": os.listdir("."), "pid": os.getpid(), "env": sorted(os.environ)}, ensure_ascii=False) + "\n")
-mine = [json.loads(l) for l in log.read_text().splitlines()]
+with log.open("a+") as f:  # 几席会同时写这份日志，不加锁就会读到别人写了一半的行
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.write(json.dumps({"cli": name, "model": model, "kind": kind, "who": who, "argv": argv, "prompt": prompt, "cwd": os.getcwd(), "cwd_files": os.listdir("."), "pid": os.getpid(), "env": sorted(os.environ)}, ensure_ascii=False) + "\n")
+    f.seek(0)
+    mine = [json.loads(l) for l in f.read().splitlines()]
 nth = sum(c["who"] == who and c["kind"] == kind for c in mine)
 fault = json.loads(os.environ.get("FAULTS", "{}")).get(f"{kind}-{who}", [])
 fault = fault[nth - 1] if nth <= len(fault) else (fault[-1] if fault and fault[-1].endswith("!") else "")
@@ -136,7 +140,11 @@ class DiscussTest(unittest.TestCase):
                                 stderr=subprocess.STDOUT, text=True, env={**self.env, **env})
 
     def log(self):
-        return [json.loads(x) for x in self.calls.read_text().splitlines()] if self.calls.exists() else []
+        if not self.calls.exists():
+            return []
+        with self.calls.open() as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            return [json.loads(x) for x in f.read().splitlines()]
 
     def data(self, run):
         return json.loads((run / "run.json").read_text())
