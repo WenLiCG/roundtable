@@ -1,6 +1,8 @@
 """统一入口 roundtable.py：在 skills/roundtable/scripts 运行 python3 -I -m unittest discover -s tests"""
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -55,6 +57,18 @@ class RouteTest(unittest.TestCase):
         self.assertNotIn("command", out)
         self.assertIsNone(out["latest_run"])
 
+    def test_local_settings_override_the_tracked_defaults(self):
+        two = {"A": "x/one", "B": "y/two"}
+        (self.ws / "settings.local.json").write_text(json.dumps({"default_mode": "pro"}))
+        (self.ws / "plus/settings.local.json").write_text(json.dumps({"seats": two}))
+        (self.ws / "pro/team-settings.local.json").write_text(json.dumps({"discussion": {"seats": two, "judge": "z/judge"}}))
+        out = self.route()
+        self.assertEqual((out["mode"], out["seats"], out["rounds"]), ("pro", two, 3))
+        self.assertEqual(out["roles"], {"judge": "z/judge", "review": "deepseek/deepseek-v4-pro"})
+        out = self.route("--mode", "plus")
+        self.assertEqual((out["seats"], out["rounds"]), (two, 3))
+        self.assertEqual(self.route("--mode", "lite")["seats"], SEATS)
+
     def test_topic_lite_with_four_seats_gives_start_command(self):
         four = {**SEATS, "D": "google/gemini-x"}
         self.select(mode="lite", seats=four, rounds=1)
@@ -92,6 +106,36 @@ class RouteTest(unittest.TestCase):
         import os
         self.run_json("lite/runs/20261029-1110-live", status="running", pid=os.getpid())
         self.assertFalse(self.route()["latest_run"]["finished"])
+
+    def test_update_waits_for_running_discussions_but_not_for_abandoned_ones(self):
+        def update():
+            return subprocess.run([sys.executable, "-I", str(self.ws / "skills/roundtable/scripts/roundtable.py"), "update"],
+                                  cwd=self.ws, capture_output=True, text=True)
+        run = self.run_json("plus/runs/20261201-0900-a", finished_at=None)
+        self.assertEqual(update().returncode, 2)
+        os.utime(run / "run.json", (0, 0))
+        out = update()
+        self.assertEqual((out.returncode, "不是用 git clone 装的" in out.stdout), (1, True), out.stdout + out.stderr)
+        with (run / "runner.lock").open("w") as lock:
+            lock.write(str(os.getpid()))
+            lock.flush()
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            out = update()
+        self.assertEqual((out.returncode, "plus/runs/20261201-0900-a" in out.stdout), (2, True))
+        lite = self.run_json("lite/runs/20261201-0901-b", status="running", pid=os.getpid())  # 由 OpenClaw 启动，没有 runner.lock
+        os.utime(lite / "run.json", (0, 0))
+        out = update()
+        self.assertEqual((out.returncode, "lite/runs/20261201-0901-b" in out.stdout), (2, True))
+
+    def test_two_progress_checks_at_once_do_not_look_like_a_running_discussion(self):
+        sys.path.insert(0, str(SCRIPTS))
+        import run_state
+        run = self.run_json("plus/runs/20261201-0900-a")
+        self.assertIsNone(run_state.runner_pid(run))
+        (run / "runner.lock").write_text("123")  # 被强行结束的进程会留下进程号
+        with (run / "runner.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.assertIsNone(run_state.runner_pid(run))
 
     def test_latest_and_unfinished_runs_across_modes(self):
         self.run_json("plus/runs/20261029-1000-old", created="x")

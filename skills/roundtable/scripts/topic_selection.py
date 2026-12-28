@@ -20,6 +20,23 @@ ROLE_LABELS = {"judge": "裁判", "review": "终稿复查"}
 SCHEMA = 2
 
 
+def read_settings(path):
+    """读默认设置，再叠加同目录的 <名字>.local.json。本机改动只写后者（不进 Git），更新代码时不会冲突。
+
+    两边都有的分组逐项合并；seats 整组替换，否则没法减少席位。
+    """
+    def merge(base, extra):
+        return {**base, **{k: merge(base[k], v) if k != "seats" and isinstance(v, dict) and isinstance(base.get(k), dict) else v
+                           for k, v in extra.items()}}
+    def load(file):
+        try:
+            return json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
+        except ValueError as exc:
+            raise ValueError(f"{file} 不是有效的 JSON：{exc}") from None
+    path = Path(path)
+    return merge(load(path), load(path.with_name(path.stem + ".local.json")))
+
+
 def validate(seats, rounds):
     """返回按席位字母排序的 {席位: 模型}；2–6 个不同模型，总轮数 1–5。"""
     if type(rounds) is not int or not 1 <= rounds <= MAX_ROUNDS:
@@ -83,9 +100,7 @@ def load_selection(workspace, agent_id, session_key):
 
 def default_mode(workspace):
     """工作区根目录 settings.json 的 default_mode；缺省为 plus。"""
-    path = Path(workspace) / "settings.json"
-    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    return validate_mode(data.get("default_mode", "plus"))
+    return validate_mode(read_settings(Path(workspace) / "settings.json").get("default_mode", "plus"))
 
 
 def resolve_mode(default, selection=None, override=None):

@@ -63,7 +63,7 @@ def die(msg: str, code: int = 2):
 def load_settings() -> dict:
     if not SETTINGS.exists():
         die(f"找不到设置文件 {SETTINGS}")
-    return json.loads(SETTINGS.read_text(encoding="utf-8"))
+    return topic_selection.read_settings(SETTINGS)
 
 
 def run_path(arg: str) -> Path:
@@ -215,6 +215,8 @@ def incidents(data: dict) -> list[str]:
 
 def next_step(run: Path, data: dict) -> str:
     rel = run_rel(run)
+    if data.get("status") == "cancelled":
+        return "本场已取消"
     if PLACEHOLDER in (run / "question.md").read_text(encoding="utf-8"):
         return f"填写 {rel}/question.md，然后运行 round {rel} 1"
     for n in range(1, data["rounds"] + 1):
@@ -357,6 +359,7 @@ def cmd_new(a) -> None:
         "topic_selection": selected,
         "hang_guard_seconds": settings.get("hang_guard_seconds", 1800),
         "language": settings.get("language", "中文"),
+        "delivery": a.delivery,
         "state": {},
         "constraints": [], "constraints_status": "unset",
         "finished_at": None,
@@ -404,7 +407,8 @@ def cmd_round(a) -> None:
         if not targets:
             die("没有可派发的席位")
     template = (TEMPLATES / ("r1.md" if n == 1 else "revise.md")).read_text(encoding="utf-8")
-    rules = (TEMPLATES / "rules.md").read_text(encoding="utf-8").strip()
+    by_text = data.get("delivery") == "text"  # 席位只回正文，由执行脚本存文件；否则席位自己写文件
+    rules = (TEMPLATES / ("rules-text.md" if by_text else "rules.md")).read_text(encoding="utf-8").strip()
     for seat in targets:
         prev = rs.get(seat, {})
         attempt = prev.get("attempt", 0) + 1
@@ -414,11 +418,18 @@ def cmd_round(a) -> None:
         if out.exists():
             old = out.with_name(f"{seat}.attempt{attempt - 1}.md")
             out.rename(old)
+        end = end_marker(data, seat, n)
+        deliver, ending = f"写入 {out}", f"文件最后一行单独写：{end}\n写完文件后，回复只写「已完成」。"
+        if by_text:
+            deliver, ending = "直接作为回复输出，不写文件，前后不加说明", ""
         retry_note = ""
         if a.retry:
             why = "；".join(prev.get("problems") or []) or "没有通过验收"
             retry_note = f"\n\n【重试】上次没有完成：{why}。"
-            if old:
+            if old and by_text:
+                retry_note += "上次的稿附在最后，已经查过的不必重查；请重新输出一份完整的答案。"
+                ending = "【上次的稿】\n" + answer_block(seat, old.read_text(encoding="utf-8"))
+            elif old:
                 retry_note += f"上次的稿在 {old}，可以接着补完，已经查过的不必重查。"
             if prev.get("needs_compression"):
                 retry_note += "只压缩上一稿，保留主结论、关键条件与来源，不引入新观点。增加 ## 压缩声明，明确写实质内容是否变化及具体变化；主持将对照前后检查。"
@@ -436,8 +447,8 @@ def cmd_round(a) -> None:
             "ROUNDS": str(total),
             "PREV": str(n - 1),
             "LANG": data["language"],
-            "OUT": str(out),
-            "END": end_marker(data, seat, n),
+            "DELIVER": deliver,
+            "ENDING": ending,
             "LAST_NOTE": (
                 "这是最后一轮：你这次写的「结论」「完整回答」「关键依据」「不确定与前提」会作为你的终稿原样展示给用户。"
                 if n == total else ""
@@ -474,6 +485,8 @@ def cmd_round(a) -> None:
                 "compression_original_metadata": {k:prev.get(k) for k in ("resolved","fallback","run_id")}}
                if prev.get("needs_compression") and old else {}),
         }
+        if by_text:
+            continue
         spawn = {
             "task": f"你是 Roundtable Plus 的讨论者 {seat}。请完整读取任务文件 {task_file} ，严格按其中的要求执行。",
             "model": data["seats"][seat],
@@ -486,6 +499,9 @@ def cmd_round(a) -> None:
         }
         print(json.dumps({"seat": seat, "spawn": spawn}, ensure_ascii=False))
     save_run(run, data)
+    if by_text:
+        print(f"已渲染第{n}轮：{'、'.join(targets)}")
+        return
     print(f"# 对每一行的 spawn 调用一次 sessions_spawn（原样照抄）；全部派发后运行 dispatched {run_rel(run)} {n} ...")
 
 
@@ -745,6 +761,17 @@ def cmd_finish(a) -> None:
     print(f"回复：{run / 'reply.md'}（原样作为最终回复发出，末尾单独一行 MEDIA:{run / 'final.md'}）")
 
 
+def cmd_cancel(a) -> None:
+    """放弃本场：不再派发、验收和整理；已有文件保留。"""
+    run = run_path(a.run)
+    data = load_run(run)
+    if data.get("finished_at"):
+        die("本场已经结束")
+    data.update(status="cancelled", finished_at=now_utc(), cancel_reason=a.reason)
+    save_run(run, data)
+    print("已取消。还在跑的席位要另外停止，它们之后交来的内容不再使用。")
+
+
 def cmd_status(a) -> None:
     if not a.run:
         rows = []
@@ -775,6 +802,8 @@ def main(argv=None) -> None:
     s.add_argument("--session-key", help="读取当前话题下拉框设置，仅冻结到本场")
     s.add_argument("--seats", help="只用部分席位，例如 A,B")
     s.add_argument("--model", action="append", help="本场换模型：席位=provider/model，可重复")
+    s.add_argument("--delivery", choices=("file", "text"), default="file",
+                   help="file：席位自己写文件（默认）；text：席位只回正文，由执行脚本存文件")
     s.set_defaults(func=cmd_new)
 
     s = sub.add_parser("constraints", help="首轮前填写结构化约束 JSON 文件（[]为无）")
@@ -827,7 +856,14 @@ def main(argv=None) -> None:
     s.add_argument("run", nargs="?")
     s.set_defaults(func=cmd_status)
 
+    s = sub.add_parser("cancel", help="放弃本场，不再派发和整理；已有文件保留")
+    s.add_argument("run")
+    s.add_argument("--reason", default="用户取消")
+    s.set_defaults(func=cmd_cancel)
+
     args = p.parse_args(argv)
+    if args.cmd not in ("new", "status", "cancel") and load_run(run_path(args.run)).get("status") == "cancelled":
+        die("本场已取消")
     args.func(args)
 
 

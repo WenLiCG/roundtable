@@ -5,6 +5,7 @@
   route --session-key KEY [--mode lite|plus|pro]  本话题的模式、阵容和下一步要读的流程文件（JSON）
   status [--session-key KEY]                    三种模式的场次，最近的在前
   test                                          共用模块和三种模式的全部测试
+  update [--branch 分支] [--force]              拉取新版本，测试通过才切换（要求工作区是 git 克隆）
   release [--force] [--skip-tests]              测试通过后把唯一版本打包到 exports/
   verify-release                                核对当前文件与发布记录是否一致
 """
@@ -12,6 +13,7 @@ import argparse
 import json
 import shlex
 import sys
+import time
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve()
@@ -29,10 +31,10 @@ LITE_START = "python3 -I skills/roundtable/engines/lite/scripts/rtl.py start --s
 def mode_defaults(mode):
     """各模式自己的默认阵容与轮数；Pro 另有裁判与终稿复查。"""
     if mode == "pro":
-        d = json.loads((WORKSPACE / "pro" / "team-settings.json").read_text(encoding="utf-8"))["discussion"]
+        d = topic.read_settings(WORKSPACE / "pro" / "team-settings.json")["discussion"]
         return {"seats": d["seats"], "rounds": min(topic.MAX_ROUNDS, d.get("max_debate_rounds", 2) + 1),
                 "roles": {"judge": d.get("judge"), "review": d.get("review_model") or d.get("judge")}}
-    data = json.loads((WORKSPACE / mode / "settings.json").read_text(encoding="utf-8"))
+    data = topic.read_settings(WORKSPACE / mode / "settings.json")
     return {"seats": data["seats"], "rounds": data["rounds"], "roles": {}}
 
 
@@ -56,6 +58,16 @@ def runs(session_key=None):
             finished = run_state.finished(mode, d, data)
             out.append({"mode": mode, "path": f"{rel}/{d.name}", "finished": finished})
     return sorted(out, key=lambda r: r["path"].rsplit("/", 1)[1], reverse=True)
+
+
+def busy_runs():
+    """还在进行的场次。没有执行进程、两小时没有任何变化的，当作已经放弃。"""
+    def active(r):
+        run = WORKSPACE / r["path"]
+        # 状态是 running 又没被 finished 判为结束的 Lite，说明进程还活着；单次调用可以超过两小时。
+        lite_running = r["mode"] == "lite" and json.loads((run / "run.json").read_text(encoding="utf-8")).get("status") == "running"
+        return lite_running or run_state.runner_pid(run) or time.time() - (run / "run.json").stat().st_mtime < 7200
+    return [r["path"] for r in runs() if not r["finished"] and active(r)]
 
 
 def cmd_route(a):
@@ -105,10 +117,24 @@ def cmd_test(a):
     return code
 
 
-def cmd_release(a):
-    busy = [r["path"] for r in runs() if r["mode"] == "lite" and not r["finished"]]
+def cmd_update(a):
+    import update
+    busy = busy_runs()
     if busy and not a.force:
-        print("Lite 还有未结束的场次，先等它们结束再发布（或加 --force）：" + "、".join(busy))
+        print("有讨论还没结束，等它结束再更新（确认已不需要时加 --force）：" + "、".join(busy))
+        return 2
+    try:
+        print(update.update(WORKSPACE, a.branch, busy=lambda: [] if a.force else busy_runs()))
+    except update.UpdateError as exc:
+        print(f"没有更新：{exc}")
+        return 1
+    return 0
+
+
+def cmd_release(a):
+    busy = busy_runs()
+    if busy and not a.force:
+        print("还有未结束的场次，先等它们结束再发布（或加 --force）：" + "、".join(busy))
         return 2
     rel = _release()
     try:
@@ -136,6 +162,10 @@ def main(argv=None):
     s.add_argument("--session-key")
     s.set_defaults(func=cmd_status)
     sub.add_parser("test").set_defaults(func=cmd_test)
+    s = sub.add_parser("update")
+    s.add_argument("--branch", help="切换到这条分支；不写就跟随当前分支")
+    s.add_argument("--force", action="store_true", help="有未结束的场次也更新")
+    s.set_defaults(func=cmd_update)
     s = sub.add_parser("release")
     s.add_argument("--force", action="store_true")
     s.add_argument("--skip-tests", action="store_true")

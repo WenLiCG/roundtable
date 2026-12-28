@@ -36,6 +36,18 @@ def lite_alive(run, data):
     return True
 
 
+def runner_pid(run):
+    """用 discuss.py 正在跑这一场的进程号，没有则 None。锁随进程结束自动释放，不会认错已退出的进程。"""
+    try:
+        with (run / "runner.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)  # 共享锁：几处同时查看时不会互相误判成“正在跑”
+            return None
+    except FileNotFoundError:
+        return None
+    except BlockingIOError:
+        return int((run / "runner.lock").read_text(encoding="utf-8") or 0) or None
+
+
 def finished(mode, run, data):
     status = data.get("status")
     if data.get("finished_at") or status in ("done", "failed", "cancelled"):

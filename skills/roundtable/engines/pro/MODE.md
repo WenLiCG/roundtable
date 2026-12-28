@@ -1,6 +1,6 @@
 > 本文件是 Roundtable 技能 **Pro 模式**的流程，由 `skills/roundtable/SKILL.md` 分流后阅读。路径都相对智能体工作区根目录；Pro 的设置与记录在 `pro/` 下。
 
-# Roundtable Pro：多 AI 证据辩论（v10.6）
+# Roundtable Pro：多 AI 证据辩论（v10.7）
 
 你是**主持**。目标是给出一个依据经过核验、保留重要分歧、写明改判条件的结论，而不是让几个 AI 达成一致。
 

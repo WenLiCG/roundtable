@@ -534,6 +534,16 @@ class LiteTest(unittest.TestCase):
         self.assertEqual(parse([{**row,"reference":99}]), "unknown")
         self.assertEqual(parse([{**row,"reason":""}]), "unknown")
 
+    def test_reasons_are_readable_and_name_the_seat(self):
+        view = {"stance": "partial", "reason": "参考 1 没写预算，参考2 与它相反，参考 9 原样保留，双方都参考 2 篇、参考 12 份资料", "style": ["参考 1 更长。", "语气更肯定"],
+                "differences": [{"category": "关键条件/依据", "detail": "我的终稿写了预算，参考 1 没有"}]}
+        data = {"seats": {s: "p/m" for s in "ABC"}, "rounds": 1, "state": {"1": {s: {"ok": True, "model": "p/m"} for s in "ABC"}},
+                "stance": {"A": {"ok": True, "model": "p/m", "refs": ["C", "B"], "views": {"C": view}}}}
+        self.assertEqual(self.rtl.stance_reasons(data, {"A": 1, "B": 1, "C": 1})[:3], [
+            "- **A 看 C**：部分同意。答案 C 没写预算，答案 B 与它相反，参考 9 原样保留，双方都参考 2 篇、参考 12 份资料",
+            "  - 关键条件/依据：我的终稿写了预算，答案 C 没有",
+            "  - 表达：答案 C 更长；语气更肯定"])
+
     def test_identity_and_missing_directed_view_cannot_confirm(self):
         self.stance_reply = json.dumps([{ "reference":i, "status":"同意","reason":"条件相同","differences":[],"style":[]} for i in (1,2)])
         run = self.new()

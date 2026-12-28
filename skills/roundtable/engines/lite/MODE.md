@@ -28,7 +28,7 @@
 
 ## 设置（`lite/settings.json`，本话题的输入框设置优先）
 
-`seats`（席位和模型）、`rounds`（默认轮数，1–5）、`hang_guard_seconds`（单次调用的卡死保护）、`reference_note`（交叉转发前的提示语）、`stance_check`（最后是否表态）。改完不用重启。
+`seats`（席位和模型）、`rounds`（默认轮数，1–5）、`hang_guard_seconds`（单次调用的卡死保护）、`reference_note`（交叉转发前的提示语）、`stance_check`（最后是否表态）。改完不用重启。本机的改动写进 `lite/settings.local.json`，不改仓库自带的文件。
 
 ## 记录
 

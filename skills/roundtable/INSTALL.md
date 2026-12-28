@@ -6,14 +6,17 @@
 
 - `skills/roundtable/SKILL.md`：统一入口和分流规则。`scripts/roundtable.py`：route / status / test / release / verify-release。`scripts/topic_selection.py`：话题设置（schema 2：模式、席位 A–F、1–5 轮、Pro 裁判与终稿复查），Control UI 插件 `roundtable-controls` 按同一格式写入 `.roundtable/<sha256(会话键)>.json`。
 - `engines/lite`：固定脚本主持（`rtl.py`）。`engines/plus`：主持加 `rt.py`。`engines/pro`：证据辩论（`debate.py` 和 `mad/`）。各引擎的 `MODE.md` 是流程，`templates/` 或 `references/` 是任务模板。
+- `scripts/discuss.py` 和 `scripts/seats/`：不经过 OpenClaw 会话，直接调用各家命令行跑完 Lite 或 Plus，目前给 Hermes 用。`hosts/hermes/`：Hermes 入口。改引擎时，两边的测试都会跑到。
 - 数据：`lite/`（settings.json、runs/、work/）、`plus/`（settings.json、runs/）、`pro/`（team-settings.json、debates/、.host/）。根目录 `settings.json` 的 `default_mode` 是没有话题设置时用的模式。
 
 ## 改动流程
 
 1. 运行 `python3 -I skills/roundtable/scripts/roundtable.py status`，确认没有未结束的场次在跑。
-2. 默认阵容、轮数只改对应模式的设置文件；规则改各 `MODE.md`；脚本改动要补测试。新增席位分工时：Plus 改 `engines/plus/templates/focus.md`；Pro 改 `engines/pro/references/templates/seat-<席位>.md`，并同步 `engines/pro/scripts/mad/judge.py` 的 `ROLE_RE`（匿名替换用）。
+2. 本机的默认阵容、轮数写在同目录的 `*.local.json`，不改仓库自带的设置文件，否则更新时会冲突；规则改各 `MODE.md`；脚本改动要补测试。新增席位分工时：Plus 改 `engines/plus/templates/focus.md`；Pro 改 `engines/pro/references/templates/seat-<席位>.md`，并同步 `engines/pro/scripts/mad/judge.py` 的 `ROLE_RE`（匿名替换用）。
 3. 运行 `python3 -I skills/roundtable/scripts/roundtable.py test`：共用模块和三种模式的测试全部要通过。
 4. 运行 `python3 -I skills/roundtable/scripts/roundtable.py release`：测试通过后把唯一版本打包到 `exports/roundtable-openclaw-v<版本>-<时间>.zip`，写入 `skills/roundtable/RELEASE.json`（各文件哈希），旧包移入回收站。`verify-release` 核对当前文件是否与发布记录一致。
+
+更新本机版本：`python3 -I skills/roundtable/scripts/roundtable.py update`。要求工作区是 git 克隆；新版本通过全部测试才切换。
 
 ## 席位与匿名
 

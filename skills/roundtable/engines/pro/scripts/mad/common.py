@@ -9,7 +9,7 @@ import re
 import sys
 import tempfile
 
-SKILL_VERSION = "10.6"
+SKILL_VERSION = "10.7"
 SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKILL_DIR = os.path.dirname(SCRIPTS_DIR)
 REF_DIR = os.path.join(SKILL_DIR, "references")
@@ -119,7 +119,8 @@ def fingerprint_dir(path):
 
 
 def settings():
-    data = json.loads(read(os.path.join(DATA_DIR, "team-settings.json"), "{}") or "{}")
+    import topic_selection
+    data = topic_selection.read_settings(os.path.join(DATA_DIR, "team-settings.json"))
     merged = json.loads(json.dumps(DEFAULT_SETTINGS))
     merged.update({k: v for k, v in data.items() if k != "discussion"})
     disc = data.get("discussion", {})

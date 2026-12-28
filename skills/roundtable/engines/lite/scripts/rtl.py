@@ -40,6 +40,7 @@ import length_policy as length
 from markdown_fences import demote, split_sections
 import topic_selection
 import run_state
+import seats as seat_routes
 SKILL_DIR = SCRIPT.parents[1]   # skills/roundtable/engines/lite
 WORKSPACE = SCRIPT.parents[5]   # 智能体工作区根目录：话题设置与相对路径的基准
 DATA = WORKSPACE / "lite"       # Lite 模式的默认设置与记录
@@ -85,7 +86,7 @@ def die(msg: str, code: int = 2):
 def load_settings() -> dict:
     if not SETTINGS.exists():
         die(f"找不到设置文件 {SETTINGS}")
-    settings = {**DEFAULTS, **json.loads(SETTINGS.read_text(encoding="utf-8"))}
+    settings = {**DEFAULTS, **topic_selection.read_settings(SETTINGS)}
     if not settings.get("seats"):
         die("settings.json 里没有 seats")
     return settings
@@ -173,6 +174,8 @@ def child_env() -> dict:
 
 def call_model(model: str, prompt: Path, timeout: int) -> dict:
     """调用一次模型，返回 {ok, text, model, seconds, error}。"""
+    if seat_routes.handles(model):  # codex/、claude/ 等开头的型号直接调用官方 CLI，不经过 OpenClaw
+        return seat_routes.ask(model, read(prompt), timeout)
     WORK.mkdir(parents=True, exist_ok=True)
     binary = openclaw_bin()
     cwd = Path(tempfile.mkdtemp(prefix=f"{prompt.parent.parent.name}-{prompt.stem}-", dir=WORK))
@@ -464,6 +467,8 @@ def parse_stance(text: str, refs: list[str]) -> dict[str, dict]:
     """Strict JSON schema. Legacy lines are retained as unknown, never inferred."""
     unknown = lambda why: {"stance": "unknown", "reason": why, "differences": [], "style": []}
     views = {r: unknown("缺项或格式未确认") for r in refs}
+    fenced = re.fullmatch(r"\s*```\w*\n(.*)\n```\s*", text, re.S)  # 有的模型仍会给 JSON 套上代码块
+    text = fenced[1] if fenced else text
     try:
         def unique_object(pairs):
             obj = {}
@@ -637,14 +642,27 @@ def stance_table(data: dict, finals: dict) -> list[str]:
 
 
 def stance_reasons(data: dict, finals: dict) -> list[str]:
+    """每位对其他人的表态理由；把匿名时用的「参考 N」换回席位字母，用户才知道说的是谁。"""
     seats = list(finals)
     views = views_of(data, seats)
     out = []
     for x in seats:
+        refs = data.get("stance", {}).get(x, {}).get("refs", [])
+
+        def named(text):
+            def seat_of(m):
+                i = int(m[1])
+                return f"答案 {refs[i - 1]}" if 1 <= i <= len(refs) else m[0]
+            # “参考 2 篇文档”里的“参考”是动词，不是席位编号
+            return re.sub(r"参考\s*(\d+)(?![\d\s]*(?:篇|份|个|条(?!件)))", seat_of, " ".join(text.split()))
+
         for y in seats:
             v = views[x].get(y)
             if x != y and v:
-                out.append(f"- {x} → {y}：{STANCE_ZH[v['stance']]}。{v['reason']}" + ("；实质分歧：" + json.dumps(v["differences"], ensure_ascii=False) if v.get("differences") else "") + ("；表达问题：" + "；".join(v["style"]) if v.get("style") else ""))
+                out.append(f"- **{x} 看 {y}**：{STANCE_ZH[v['stance']]}。{named(v['reason'])}")
+                out += [f"  - {diff['category']}：{named(diff['detail'])}" for diff in v.get("differences") or []]
+                if v.get("style"):
+                    out.append("  - 表达：" + "；".join(named(s).rstrip("。；") for s in v["style"]))
     return out
 
 
@@ -670,6 +688,10 @@ def changes_lines(run: Path, data: dict) -> list[str]:
 
 def incidents(data: dict) -> list[str]:
     notes = []
+    if data.get("status") == "cancelled":
+        missing = [f"第{n}轮 {seat}" for n, rs in data["state"].items() for seat, st in rs.items() if "finished_at" not in st]
+        missing += [f"{seat} 的表态" for seat, st in data.get("stance", {}).items() if not st.get("done")]
+        notes.append("本场中途停止" + (f"，没有等到：{'、'.join(missing)}" if missing else ""))
     for n in range(1, data["rounds"] + 1):
         for seat, st in data["state"].get(str(n), {}).items():
             if "finished_at" not in st:

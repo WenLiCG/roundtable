@@ -48,6 +48,25 @@ class RoundtableTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
+    def test_cancelled_run_is_closed_for_good(self):
+        self.rt("new", self.rel)
+        self.fill(self.run / "question.md")
+        self.rt("round", self.rel, "1")
+        self.rt("cancel", self.rel, "--reason", "不需要了")
+        self.assertEqual((self.state()["status"], self.state()["cancel_reason"]), ("cancelled", "不需要了"))
+        self.assertIn("没有未完成的场次", self.rt("status"))
+        self.assertIn("本场已取消", self.rt("status", self.rel))
+        for args in (["check", self.rel, "1"], ["round", self.rel, "1", "--retry", "A"], ["digest", self.rel], ["finish", self.rel]):
+            self.assertIn("本场已取消", self.rt(*args, code=2))
+        self.assertIn("已经结束", self.rt("cancel", self.rel, code=2))
+
+    def test_local_settings_replace_the_lineup(self):
+        local = {"seats": {"A": "x/one", "B": "y/two"}, "rounds": 2}
+        (self.ws / "plus" / "settings.local.json").write_text(json.dumps(local), encoding="utf-8")
+        self.rt("new", self.rel)
+        self.assertEqual((self.state()["seats"], self.state()["rounds"]), (local["seats"], 2))
+        self.assertEqual(self.state()["hang_guard_seconds"], 1800)
+
     def rt(self, *args, code=0):
         p = subprocess.run([sys.executable, "-I", str(self.script), *args],
                            cwd=self.ws, capture_output=True, text=True)
