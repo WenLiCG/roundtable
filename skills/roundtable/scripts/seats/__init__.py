@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import concurrent.futures as cf
 import importlib
 import json
 import os
@@ -85,9 +86,12 @@ class Runner:
         except subprocess.TimeoutExpired:
             raise SeatError(f"{self.timeout} 秒内没有结束") from None
         finally:
-            if proc.poll() is None:
+            if proc.returncode is None:  # 没有正常收完。主进程可能已经退出，只是它的子进程还占着输出，也要结束
                 _kill(proc, signal.SIGKILL)
-                proc.communicate()
+                try:
+                    proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass  # 有后代脱离了进程组，还占着输出；不等它
             _live.discard(proc)
         if _stopped:
             raise SeatError("已停止")
@@ -115,21 +119,28 @@ def ask(model: str, prompt: str, timeout: int) -> dict:
 
 def catalog() -> list[dict]:
     """本机可选的型号，按入口分组；不可用的入口写明原因。只查登录和列表，不调用模型。"""
-    out = []
-    for name, label in ROUTES.items():
+    def group(name: str) -> dict:
         try:
             if not shutil.which(name):
                 raise SeatError("未安装")
             rows, reason = [{"id": f"{name}/{m}", "note": note} for m, note in _module(name).models()], None
         except (SeatError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             rows, reason = [], str(exc) or type(exc).__name__
-        out.append({"route": name, "label": label, "models": rows, "unavailable": reason})
-    return out
+        return {"route": name, "label": ROUTES[name], "models": rows, "unavailable": reason}
+    with cf.ThreadPoolExecutor(len(ROUTES)) as pool:  # 每家要等一两秒，一起查
+        try:
+            return list(pool.map(group, ROUTES))
+        except KeyboardInterrupt:  # 按了 Ctrl-C，就不用等卡住的那家到点
+            stop_all()
+            raise
 
 
-def quick(argv, timeout=30):
-    """登录与型号查询用的短命令。"""
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=_env())
+LIST_SECONDS = 20  # 查一次登录或型号列表最多等多久。每家最多查两次，合计要明显小于设置页的 60 秒
+
+
+def quick(argv):
+    """登录与型号查询用的短命令：在当前目录运行，超时就连同它的子进程一起结束。"""
+    return Runner(LIST_SECONDS, None)(argv)
 
 
 def events(proc):

@@ -38,7 +38,7 @@ def call(model, prompt, run):
 def models():
     if quick(["codex", "login", "status"]).returncode:
         raise SeatError("未登录：运行 codex login")
-    proc = quick(["codex", "debug", "models"], timeout=60)  # 只取型号目录，不调用模型
+    proc = quick(["codex", "debug", "models"])  # 只取型号目录，不调用模型
     rows = json.loads(proc.stdout)["models"] if proc.returncode == 0 else []
     listed = [(r["slug"], r.get("display_name") or r["slug"]) for r in rows if r.get("visibility") == "list"]
     if not listed:

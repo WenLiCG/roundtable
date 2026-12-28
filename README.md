@@ -29,11 +29,21 @@ cd ~/.local/share/roundtable
 python3 -I skills/roundtable/scripts/roundtable.py test      # 离线测试，约一分钟
 python3 -I skills/roundtable/scripts/discuss.py models       # 看本机有哪些型号可用
 hermes config set skills.external_dirs '["~/.local/share/roundtable/hosts/hermes"]'
+
+# 设置页
+mkdir -p ~/.hermes/plugins ~/.hermes/desktop-plugins
+ln -sfn ~/.local/share/roundtable/hosts/hermes/plugin ~/.hermes/plugins/roundtable-settings
+ln -sfn ~/.local/share/roundtable/hosts/hermes/plugin/ui ~/.hermes/desktop-plugins/roundtable-settings
+hermes plugins enable roundtable-settings
 ```
 
-最后一条会替换原有的 `external_dirs`；已经配置过别的目录时，要一起写进去。
+`hermes config set` 会替换原有的 `external_dirs`；已经配置过别的目录时，要一起写进去。
 
-新开一个对话，输入 `/roundtable 你的问题`，或者直接说“用 GPT、Claude、Gemini 讨论一下……”。聊天里会出现一张表单，选好模式、阵容和轮数后点“开始讨论”。讨论在后台进行，结束后 Hermes 会发来摘要和完整报告。
+**选 AI 和轮数：** 刷新 Hermes 网页（不用重启），左侧会多一个「圆桌」。在那里选模式、轮数和每个角色用的 AI，讨论者可以增减，2–6 位。保存后一直有效，保存本身不调用模型。
+
+**开始讨论：** 在默认的 Hermes 里新开对话，输入 `/roundtable 你的问题`，或者直接说“开个圆桌，问题是……”。保存过设置就直接开始；没保存过，聊天里会出现一张表单，选好再点“开始讨论”。只想改这一场，就在话里说明，比如“这次用 3 轮”。讨论在后台进行，结束后 Hermes 会发来摘要和完整报告。
+
+设置页在 Hermes 网页版里测过，原生桌面端还没有测。
 
 - **额度：** 用的是各命令行自己的订阅登录。脚本会去掉环境里的 API 密钥，避免变成按量计费。套餐用完后会不会继续扣费，取决于你在各家账号里的设置；Gemini 这一席已关掉套餐外的付费点数。
 - **权限：** 席位只能联网查证，不能读本机文件、运行命令或使用连接器。2026-12-27 用 codex 0.179、Claude Code 2.1.358、agy 1.6.1 实测过。
@@ -53,7 +63,9 @@ hermes config set skills.external_dirs '["~/.local/share/roundtable/hosts/hermes
 {"seats": {"A": "anthropic/claude-sonnet-5-5", "B": "openai/gpt-6.1-sol"}, "rounds": 2}
 ```
 
-`seats` 会整组替换，其他项逐项覆盖。这些文件不进 Git。Hermes 不读这里的阵容，以表单为准。
+`seats` 会整组替换，其他项逐项覆盖。这些文件不进 Git。
+
+Hermes 不用上面这些阵容，它用「圆桌」页保存的设置。那份设置在根目录 `settings.local.json` 的 `discuss` 里，也可以用命令查看和修改：`discuss.py config`、`discuss.py config --rounds 3`。
 
 ## 更新
 
@@ -67,6 +79,8 @@ python3 -I skills/roundtable/scripts/roundtable.py update
 
 讨论规则、模板和报告格式更新后，各个 agent 都会用上，不需要分别修改。
 
+Hermes 里也不用重启，只有一个例外：这次更新改了设置页的后端 `hosts/hermes/plugin/dashboard/plugin_api.py`。这时要在网页左侧的 Hermes Market → Installed 里，把 `roundtable-settings` 关掉再打开，几秒后生效。
+
 ## 仓库结构
 
 ```text
@@ -76,13 +90,13 @@ skills/roundtable/
   scripts/seats/             怎么调用每种模型，一种一个小文件
   scripts/roundtable.py      OpenClaw 分流；测试、更新和打包
   SKILL.md                   OpenClaw 入口
-hosts/hermes/                Hermes 入口：技能说明和表单
+hosts/hermes/                Hermes 入口：技能说明、聊天里的表单、左侧的设置页
 AGENTS.md                    OpenClaw 专用智能体的说明
 lite/ plus/ pro/             默认设置；运行记录也在这里，不进 Git
 docs/                        OpenClaw 更新说明、审查处理结果
 ```
 
-**接入新的 agent：** 写一页说明，让它把问题存成文件，运行 `discuss.py new` 和 `discuss.py run`，再按命令最后的提示整理和交付。参考 `hosts/hermes/roundtable/SKILL.md`。
+**接入新的 agent：** 写一页说明，让它把问题存成文件，运行 `discuss.py new` 和 `discuss.py run`，再按命令最后的提示整理和交付。参考 `hosts/hermes/roundtable/SKILL.md`。要做设置页，读写都用 `discuss.py config --json`，型号列表用 `discuss.py models --json`。
 
 **接入新的模型：** 在 `scripts/seats/` 加一个文件，实现“输入提示词，返回正文和实际型号”，再登记到 `seats/__init__.py` 的 `ROUTES`。
 

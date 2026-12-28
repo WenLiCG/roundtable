@@ -42,7 +42,7 @@ def call(model, prompt, run):
 
 
 def models():
-    proc = quick(["agy", "models"], timeout=60)
+    proc = quick(["agy", "models"])
     rows = [line.split("\t") for line in proc.stdout.splitlines() if "\t" in line]
     if proc.returncode or not rows:
         raise SeatError("未登录或无法取得型号列表：运行 agy 登录")

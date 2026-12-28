@@ -18,26 +18,28 @@ import discuss  # noqa: E402
 import seats  # noqa: E402
 import topic_selection as topic  # noqa: E402
 
-DEFAULT_ROUTES = ("codex", "claude", "agy")  # 没有上次记录时，每个可用入口各出一个默认型号
-
-
-def roles():
-    rows = []
-    for line in (CORE / "engines/plus/templates/focus.md").read_text(encoding="utf-8").splitlines():
-        seat, sep, text = line.partition("｜")
-        if sep and seat in topic.SEAT_LETTERS:
-            rows.append((seat, text.split("：", 1)[0]))
-    return rows
+DEFAULT_ROUTES = ("codex", "claude", "agy")  # 没有可沿用的选择时，每个可用入口各出一个默认型号
 
 
 def last_choice(groups):
-    """沿用最近一场的选择；型号已不可用的席位不带。"""
+    """先用保存的设置，其次沿用最近一场；型号已不可用的席位不带。"""
     ready = {g["route"]: [m["id"] for m in g["models"]] for g in groups if g["models"]}
-    for run in discuss.all_runs():
-        data = discuss.load(run)
-        picked = {s: m for s, m in data["seats"].items() if m.partition("/")[0] in ready}
+
+    def earlier():
+        try:
+            saved = discuss.saved_config()
+        except ValueError:  # 保存的设置坏了，正好用表单重选
+            saved = None
+        if saved:
+            yield saved
+        for run in discuss.all_runs():
+            data = discuss.load(run)
+            yield {"mode": discuss.mode_of(run), "rounds": data["rounds"], "seats": data["seats"]}
+
+    for choice in earlier():
+        picked = {s: m for s, m in choice["seats"].items() if m.partition("/")[0] in ready}
         if len(picked) >= topic.MIN_SEATS:
-            return {"mode": discuss.mode_of(run), "rounds": data["rounds"], "seats": picked}
+            return {**choice, "seats": picked}
     first = [ready[r][0] for r in DEFAULT_ROUTES if r in ready] + [ms[0] for r, ms in ready.items() if r not in DEFAULT_ROUTES]
     return {"mode": "plus", "rounds": 2, "seats": dict(zip(topic.SEAT_LETTERS, first[:3]))}
 
@@ -45,7 +47,7 @@ def last_choice(groups):
 def build(question_file, groups):
     question = " ".join(question_file.read_text(encoding="utf-8").split())
     data = {"question": question[:120] + ("…" if len(question) > 120 else ""), "file": str(question_file),
-            "roles": roles(), "groups": groups, "last": last_choice(groups)}
+            "roles": [(r["seat"], r["name"]) for r in discuss.roles()], "groups": groups, "last": last_choice(groups)}
     # 题目里可能有 </script>，不能让它提前结束脚本。
     blob = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     return (HERE.parent / "assets/form.html").read_text(encoding="utf-8").replace("/*DATA*/null", blob)

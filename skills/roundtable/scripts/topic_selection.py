@@ -30,9 +30,12 @@ def read_settings(path):
                            for k, v in extra.items()}}
     def load(file):
         try:
-            return json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
+            data = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
         except ValueError as exc:
             raise ValueError(f"{file} 不是有效的 JSON：{exc}") from None
+        if not isinstance(data, dict):
+            raise ValueError(f"{file} 的内容应该是一个 JSON 对象")
+        return data
     path = Path(path)
     return merge(load(path), load(path.with_name(path.stem + ".local.json")))
 

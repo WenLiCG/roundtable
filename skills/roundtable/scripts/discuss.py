@@ -4,6 +4,7 @@
 在任意目录运行：python3 -I <仓库>/skills/roundtable/scripts/discuss.py <命令>
 
   models  本机可选的型号
+  config  查看或保存默认的模式、轮数和阵容；new 没写明的就用它
   new     建一场（只检查参数，不调用模型）
   run     跑完一场；中断后再运行一次就是续跑，已通过的答案不重跑
   stop    停止正在跑的一场，并打印接下来能用的命令；Lite 停下后不能续跑
@@ -223,6 +224,46 @@ def lite_summary(run: Path) -> str:
     return f"请把 {run / 'summary.md'} 原样发给用户，并附上 {run / 'final.md'}"
 
 
+# ---------- 保存的设置：各宿主的设置页和 new 都读这一份 ----------
+
+def roles() -> list[dict]:
+    """Plus 的六种分工，按席位排列；brief 就是写进任务里的原话。"""
+    lines = (SKILL_DIR / "engines/plus/templates/focus.md").read_text(encoding="utf-8").splitlines()
+    rows = [(seat, *text.split("：", 1)) for seat, sep, text in (line.partition("｜") for line in lines) if sep and seat in topic.SEAT_LETTERS]
+    return [{"seat": seat, "name": name, "brief": brief} for seat, name, brief in rows]
+
+
+def saved_config() -> dict | None:
+    """用户保存的 {mode, rounds, seats}；没保存过时返回 None。"""
+    value = topic.read_settings(WORKSPACE / "settings.json").get("discuss")
+    if value is None:
+        return None
+    try:
+        if value["mode"] not in NAMES:
+            raise ValueError("模式只能是 plus 或 lite")
+        return {"mode": value["mode"], "rounds": value["rounds"], "seats": topic.validate(value["seats"], value["rounds"])}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"保存的阵容无效，请重新保存：{exc}") from None
+
+
+def save_config(value: dict) -> None:
+    path = WORKSPACE / "settings.local.json"
+    data = topic.read_settings(path)  # 保留文件里的其他设置；文件损坏时报错，不覆盖
+    tmp = path.with_name(f"settings.{os.getpid()}.local.json")
+    tmp.write_text(json.dumps({**data, "discuss": value}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def wanted(a) -> dict:
+    """命令行写明的优先，没写的用保存的。--seat 只要写了，就是完整阵容。"""
+    base = {} if a.mode and a.rounds is not None and a.seat else saved_config()
+    if base is None:
+        die("还没有保存阵容，这次要写全 --mode、--rounds 和每个 --seat")
+    seats, rounds = topic.resolve({"seats": {}}, models=a.seat or [f"{s}={m}" for s, m in base["seats"].items()],
+                                  rounds=base["rounds"] if a.rounds is None else a.rounds)
+    return {"mode": a.mode or base["mode"], "rounds": rounds, "seats": seats}
+
+
 # ---------- 命令 ----------
 
 def cmd_models(a) -> None:
@@ -236,17 +277,35 @@ def cmd_models(a) -> None:
             print(f"  {m['id']}  {m['note']}")
 
 
+def cmd_config(a) -> None:
+    if a.mode or a.seat or a.rounds is not None:
+        save_config(wanted(a))
+    try:
+        saved, problem = saved_config(), None
+    except ValueError as exc:
+        saved, problem = None, str(exc)
+    if a.json:
+        print(json.dumps({"saved": saved, "problem": problem, "roles": roles(), "min_seats": topic.MIN_SEATS,
+                          "max_rounds": topic.MAX_ROUNDS}, ensure_ascii=False, indent=1))
+    elif saved:
+        names = {r["seat"]: f" {r['name']}" for r in roles()} if saved["mode"] == "plus" else {}
+        say(f"{NAMES[saved['mode']]}，{saved['rounds']} 轮\n" + "\n".join(f"{s}{names.get(s, '')}：{m}" for s, m in saved["seats"].items()))
+    else:
+        say(problem or "还没有保存阵容。")
+
+
 def cmd_new(a) -> None:
     question = Path(a.question_file).read_text(encoding="utf-8").strip()
-    chosen, rounds = topic.resolve({"seats": {}, "rounds": a.rounds}, models=a.seat, rounds=a.rounds)
+    want = wanted(a)
+    mode, rounds, chosen = want["mode"], want["rounds"], want["seats"]
     if not question:
         die("问题是空的")
     for model in chosen.values():
         cli = model.partition("/")[0] if seats.handles(model) else "openclaw"
         if not shutil.which(cli):
             die(f"{model} 用不了：本机没有 {cli} 命令。型号写成「入口/型号」，可选的用 models 查看")
-    settings = {**rtl.DEFAULTS, **topic.read_settings(WORKSPACE / a.mode / "settings.json"), "seats": chosen}
-    if a.mode == "lite":
+    settings = {**rtl.DEFAULTS, **topic.read_settings(WORKSPACE / mode / "settings.json"), "seats": chosen}
+    if mode == "lite":
         run = rtl.new_run(question, settings, rounds)
     else:
         now = datetime.now(ZoneInfo(settings["timezone"]))  # 和 Lite 用同一时区命名，场次才能按名字排先后
@@ -254,8 +313,8 @@ def cmd_new(a) -> None:
         rt("new", run, "--delivery", "text", "--rounds", rounds, "--seats", ",".join(chosen),
            *[x for s, m in chosen.items() for x in ("--model", f"{s}={m}")])
         (run / "question.md").write_text(f"# 问题\n\n{question}\n\n提问日期：{now:%Y-%m-%d}\n", encoding="utf-8")
-    calls = len(chosen) * rounds + (len(chosen) if a.mode == "lite" and settings["stance_check"] else 0)
-    say(f"已建 {NAMES[a.mode]} 场次：{'，'.join(f'{s} {m}' for s, m in chosen.items())}；{rounds} 轮，预计调用 {calls} 次（失败重试另计）\n"
+    calls = len(chosen) * rounds + (len(chosen) if mode == "lite" and settings["stance_check"] else 0)
+    say(f"已建 {NAMES[mode]} 场次：{'，'.join(f'{s} {m}' for s, m in chosen.items())}；{rounds} 轮，预计调用 {calls} 次（失败重试另计）\n"
         f"场次目录：{run}\n开始：python3 -I {SCRIPT} run {run}")
 
 
@@ -404,12 +463,16 @@ def main(argv=None) -> None:
     s = sub.add_parser("models", help="本机可选的型号")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_models)
-    s = sub.add_parser("new", help="建一场；不调用模型")
-    s.add_argument("--mode", choices=tuple(NAMES), required=True)
-    s.add_argument("--rounds", type=int, required=True)
-    s.add_argument("--seat", action="append", required=True, metavar="A=入口/型号")
-    s.add_argument("--question-file", required=True)
-    s.set_defaults(func=cmd_new)
+    for name, func, text in (("config", cmd_config, "查看或保存默认的模式、轮数和阵容"), ("new", cmd_new, "建一场；不调用模型")):
+        s = sub.add_parser(name, help=text)
+        s.add_argument("--mode", choices=tuple(NAMES))
+        s.add_argument("--rounds", type=int)
+        s.add_argument("--seat", action="append", metavar="A=入口/型号", help="写了就是完整阵容，每位讨论者写一次")
+        s.set_defaults(func=func)
+        if name == "new":
+            s.add_argument("--question-file", required=True)
+        else:
+            s.add_argument("--json", action="store_true")
     for name, func, text in (("run", cmd_run, "跑完或续跑一场"), ("stop", cmd_stop, "停止正在跑的一场"),
                              ("close", cmd_close, "按已有答案整理"), ("cancel", cmd_cancel, "放弃一场"),
                              ("status", cmd_status, "查看进度")):

@@ -439,6 +439,61 @@ class DiscussTest(unittest.TestCase):
             self.assertIn("不是 Lite 或 Plus 的场次目录", self.cmd(name, "", code=2))
         self.assertIn("没有正在跑的场次", self.cmd("stop", code=2))
 
+    # ---------- 保存的设置 ----------
+
+    def saved(self):
+        return json.loads(self.cmd("config", "--json"))["saved"]
+
+    def test_saved_config_is_used_for_whatever_is_not_specified(self):
+        q = ("--question-file", self.question)
+        self.assertIn("还没有保存阵容", self.cmd("new", *q, code=2))
+        self.assertIn("还没有保存阵容", self.cmd("config"))
+        self.cmd("config", "--mode", "lite", "--rounds", 1, "--seat", "D=claude/c", "--seat", "A=codex/g")
+        def made(*args):
+            run = Path(re.search(r"场次目录：(.+)", self.cmd("new", *args, *q))[1])
+            return run.parent.parent.name, self.data(run)["rounds"], self.data(run)["seats"]
+        self.assertEqual(made(), ("lite", 1, {"A": "codex/g", "D": "claude/c"}))
+        self.assertEqual(made("--mode", "plus", "--rounds", 3), ("plus", 3, {"A": "codex/g", "D": "claude/c"}))
+        # 写了 --seat 就是完整阵容，不和保存的混在一起；表单提交的就是这种
+        self.assertEqual(made("--seat", "B=codex/g", "--seat", "C=agy/x"), ("lite", 1, {"B": "codex/g", "C": "agy/x"}))
+
+    def test_config_changes_only_what_is_given(self):
+        local = self.ws / "settings.local.json"
+        local.write_text('{"default_mode": "pro"}')
+        self.assertIn("还没有保存阵容", self.cmd("config", "--rounds", 3, code=2))
+        self.cmd("config", "--mode", "plus", "--rounds", 2, "--seat", "A=codex/g", "--seat", "B=claude/c")
+        out = self.cmd("config", "--rounds", 3)
+        self.assertIn("Plus，3 轮", out)
+        self.assertIn("A 建构：codex/g", out)
+        self.assertEqual(self.saved(), {"mode": "plus", "rounds": 3, "seats": {"A": "codex/g", "B": "claude/c"}})
+        for bad in (["--rounds", 6], ["--seat", "A=codex/g"], ["--seat", "A=codex/g", "--seat", "B=codex/g"], ["--seat", "A=x;id", "--seat", "B=codex/g"]):
+            self.assertIn("错误", self.cmd("config", *bad, code=2))
+        self.assertEqual(self.saved()["rounds"], 3)
+        self.assertEqual(json.loads(local.read_text())["default_mode"], "pro")
+        self.assertEqual([p.name for p in self.ws.glob("*.local.json")], ["settings.local.json"])
+
+    def test_damaged_saved_config_is_reported_and_can_be_replaced(self):
+        local = self.ws / "settings.local.json"
+        local.write_text('{"discuss": {"mode": "plus", "rounds": 9, "seats": {"A": "codex/g"}}}')
+        self.assertIn("请重新保存", self.cmd("new", "--question-file", self.question, code=2))
+        shown = json.loads(self.cmd("config", "--json"))
+        self.assertIsNone(shown["saved"])
+        self.assertIn("请重新保存", shown["problem"])
+        self.cmd("config", "--mode", "plus", "--rounds", 2, "--seat", "A=codex/g", "--seat", "B=claude/c")
+        self.assertEqual(self.saved()["rounds"], 2)
+        for broken, why in (("{,}", "不是有效的 JSON"), ("[]", "应该是一个 JSON 对象")):
+            local.write_text(broken)
+            self.assertIn(why, json.loads(self.cmd("config", "--json"))["problem"])
+            self.assertIn(why, self.cmd("config", "--rounds", 3, code=2))
+            self.assertEqual(local.read_text(), broken)
+
+    def test_config_describes_the_roles_for_a_settings_page(self):
+        shown = json.loads(self.cmd("config", "--json"))
+        self.assertEqual([r["seat"] for r in shown["roles"]], list("ABCDEF"))
+        self.assertEqual(shown["roles"][1]["name"], "找错")
+        self.assertTrue(all(r["brief"] and "：" not in r["name"] for r in shown["roles"]))
+        self.assertEqual((shown["min_seats"], shown["max_rounds"]), (2, 5))
+
     def test_broken_local_settings_are_named(self):
         (self.ws / "plus/settings.local.json").write_text('{"rounds": 2,}')
         out = self.cmd("new", "--mode", "plus", "--rounds", 2, "--seat", "A=codex/m", "--seat", "B=claude/m", "--question-file", self.question, code=2)
@@ -484,6 +539,32 @@ class DiscussTest(unittest.TestCase):
         self.assertEqual([m["id"] for m in groups["agy"]["models"]], ["agy/gemini-test-high", "agy/gemini-test-low"])
         self.assertEqual(groups["claude"]["unavailable"], "未安装")
         self.assertTrue(groups["hermes"]["models"][0]["id"].startswith("hermes/xai-oauth/"))
+
+    def test_a_cli_that_hangs_is_named_and_the_others_are_still_listed(self):
+        core = self.ws / "skills/roundtable/scripts/seats/__init__.py"
+        core.write_text(core.read_text().replace("LIST_SECONDS = 20", "LIST_SECONDS = 3"))
+        # 和 codex 一样，外层只是包装：agy 的外层一直不退；hermes 的外层已退出，子进程还占着输出。
+        # 两家各有一个后代脱离了进程组，结束不了它，但也不能跟着它等。
+        for name, ending in (("agy", "time.sleep(60)"), ("hermes", "")):
+            (self.bin / name).write_text(f"#!{sys.executable}\nimport subprocess, time\nsubprocess.Popen(['sh', '-c', 'sleep 8; touch {self.tmp}/{name}.late'])\n"
+                                         f"subprocess.Popen(['sleep', '12'], start_new_session=True)\n{ending}\n")
+        started = time.monotonic()
+        groups = {g["route"]: g for g in json.loads(self.cmd("models", "--json"))}
+        self.assertLess(time.monotonic() - started, 8)
+        for name in ("agy", "hermes"):
+            self.assertEqual((groups[name]["models"], groups[name]["unavailable"]), ([], "3 秒内没有结束"))
+        self.assertTrue(groups["codex"]["models"] and groups["claude"]["models"])
+        time.sleep(max(0, started + 9.5 - time.monotonic()))
+        self.assertEqual(list(self.tmp.glob("*.late")), [])  # 子进程也一起结束了，没有留在后台
+
+    def test_interrupting_the_model_list_does_not_wait_for_a_stuck_cli(self):
+        (self.bin / "agy").write_text(f"#!/bin/sh\ntouch {self.tmp}/started\nsleep 60\n")
+        proc = subprocess.Popen([sys.executable, "-I", str(self.script), "models"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # 后台任务里 SIGINT 可能是被忽略的
+        self.addCleanup(proc.kill)
+        self.wait(lambda: (self.tmp / "started").exists())
+        proc.send_signal(signal.SIGINT)
+        self.assertNotEqual(proc.wait(timeout=10), 0)
 
 
 class TidyTest(unittest.TestCase):

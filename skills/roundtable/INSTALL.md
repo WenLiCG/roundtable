@@ -6,7 +6,7 @@
 
 - `skills/roundtable/SKILL.md`：统一入口和分流规则。`scripts/roundtable.py`：route / status / test / release / verify-release。`scripts/topic_selection.py`：话题设置（schema 2：模式、席位 A–F、1–5 轮、Pro 裁判与终稿复查），Control UI 插件 `roundtable-controls` 按同一格式写入 `.roundtable/<sha256(会话键)>.json`。
 - `engines/lite`：固定脚本主持（`rtl.py`）。`engines/plus`：主持加 `rt.py`。`engines/pro`：证据辩论（`debate.py` 和 `mad/`）。各引擎的 `MODE.md` 是流程，`templates/` 或 `references/` 是任务模板。
-- `scripts/discuss.py` 和 `scripts/seats/`：不经过 OpenClaw 会话，直接调用各家命令行跑完 Lite 或 Plus，目前给 Hermes 用。`hosts/hermes/`：Hermes 入口。改引擎时，两边的测试都会跑到。
+- `scripts/discuss.py` 和 `scripts/seats/`：不经过 OpenClaw 会话，直接调用各家命令行跑完 Lite 或 Plus，目前给 Hermes 用。`hosts/hermes/roundtable/`：Hermes 的技能说明和表单；`hosts/hermes/plugin/`：Hermes 的设置页，只转发给 `discuss.py config`，规则不写在里面。改引擎时，两边的测试都会跑到。改了设置页的 `plugin_api.py`，要在 Hermes 网页的插件页把 `roundtable-settings` 关掉再打开，或者重启网关，才会用上（命令行的 `hermes plugins disable`、`enable` 不行）；改界面或核心不用。
 - 数据：`lite/`（settings.json、runs/、work/）、`plus/`（settings.json、runs/）、`pro/`（team-settings.json、debates/、.host/）。根目录 `settings.json` 的 `default_mode` 是没有话题设置时用的模式。
 
 ## 改动流程

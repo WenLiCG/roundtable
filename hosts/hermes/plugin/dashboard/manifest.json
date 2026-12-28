@@ -1,0 +1,8 @@
+{
+  "name": "roundtable-settings",
+  "label": "圆桌",
+  "api": "plugin_api.py",
+  "tab": {
+    "hidden": true
+  }
+}

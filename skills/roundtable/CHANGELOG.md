@@ -4,7 +4,8 @@
 
 - 新增 `scripts/discuss.py`：不依赖宿主，跑完一场 Lite 或 Plus，包括重试、停止、续跑和取消。Pro 暂不支持。
 - 新增 `scripts/seats/`：直接调用 Codex、Claude Code、Antigravity、Hermes 和 OpenClaw，一种一个小文件。
-- 新增 `hosts/hermes/`：Hermes 的技能说明和聊天里的开场表单。
+- 新增 `hosts/hermes/`：Hermes 的技能说明、聊天里的开场表单，以及左侧的「圆桌」设置页（模式、轮数、每个角色用的 AI，讨论者可增减）。
+- 新增 `discuss.py config`：保存默认的模式、轮数和阵容，`new` 没写明的就用它。
 - 新增 `roundtable.py update`：新版本通过全部测试才切换。
 - 本机设置写进 `*.local.json`，不进 Git，更新时不冲突。
 - 发布前会检查三种模式里正在进行的场次。
