@@ -31,17 +31,30 @@ def coverage(run_dir, ledger):
                     cursor = pos + len(part)
                 if matched:
                     available.add(eid)
+    grades = {}
+    for eid, cells in ev.items():
+        grade = next((c for c in cells if c.startswith('等级')), '')
+        match = re.match(r'等级\s*([ABC])(?![A-Za-z])', grade)
+        unverified = any('未核验' in c for c in cells if c.startswith(('等级', '核验')))
+        if match and not unverified:
+            grades[eid] = match.group(1)
     out = {}
     for kid, cells in claims.items():
         if '事实' not in judge._types(cells) or not any(re.match(r'关键度\s*高', c) for c in cells):
             continue
         sup = judge._ids_after(cells, '支持', 'E') or set()
         opp = judge._ids_after(cells, '反对', 'E') or set()
-        critical = {e for e in opp if any(re.match(r'等级\s*[AB]', c) for c in ev.get(e, []))}
+        valid = sup & grades.keys()
+        critical = {e for e in opp if grades.get(e) in ('A', 'B')}
         missing = sorted(critical - available)
-        out[kid] = {'support': sorted(sup), 'critical_opposition': sorted(critical),
-                    'covered': sorted((sup | critical) & available),
-                    'missing': missing, 'complete': bool(sup & available) and not missing}
+        supported = bool(valid & available)
+        # An opposition-only claim can have complete materials, but never
+        # count that as evidence *for* the claim.
+        out[kid] = {'support': sorted(sup), 'valid_support': sorted(valid),
+                    'critical_opposition': sorted(critical),
+                    'covered': sorted((valid | critical) & available), 'missing': missing,
+                    'support_covered': supported, 'opposition_covered': not missing,
+                    'complete': (supported or (not valid and bool(critical))) and not missing}
     return out
 
 

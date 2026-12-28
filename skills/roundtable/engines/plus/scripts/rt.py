@@ -18,8 +18,9 @@ from zoneinfo import ZoneInfo
 
 SCRIPT = Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT.parent))
-sys.path.insert(1, str(SCRIPT.parents[3] / "scripts"))  # skills/roundtable/scripts：三种模式共用的话题设置
+sys.path.insert(1, str(SCRIPT.parents[3] / "scripts"))  # skills/roundtable/scripts：共用模块
 import length_policy as length
+from markdown_fences import demote, split_sections
 import topic_selection
 SKILL_DIR = SCRIPT.parents[1]   # skills/roundtable/engines/plus
 WORKSPACE = SCRIPT.parents[5]   # 智能体工作区根目录：话题设置与相对路径的基准
@@ -33,9 +34,8 @@ R1_SECTIONS = ["结论", "完整回答", "关键依据", "不确定与前提"]
 REVISE_SECTIONS = ["对其他答案的意见", "修改记录", "结论", "完整回答", "关键依据", "不确定与前提", "仍存在的分歧"]
 # 这些小节只给主持整理用，不在终稿里展示：「仍存在的分歧」针对的是别人上一轮的版本，放进终稿会过时。
 PROCESS_SECTIONS = {"压缩声明", "对其他答案的意见", "修改记录", "仍存在的分歧"}
-VENDOR_RE = re.compile(r"claude|anthropic|chatgpt|openai|gpt-?\d|deepseek|sonnet|opus|gemini|深度求索", re.I)
-FENCE_RE = re.compile(r"^\s*(```|~~~)")
-H2_RE = re.compile(r"^##(?!#)\s*(.+?)\s*[:：]?\s*$")
+VENDOR_RE = re.compile(
+    r"(?<![A-Za-z])(?:claude|anthropic|chatgpt|openai|gpt-?\d*|codex|deepseek|sonnet|opus|haiku|gemini|qwen|kimi|grok)(?![A-Za-z])|深度求索", re.I)
 EXIT_PENDING = 3
 STATUS_ZH = {"rendered": "已渲染", "dispatched": "已派发", "accepted": "通过", "failed": "未完成"}
 
@@ -111,25 +111,6 @@ def end_marker(data: dict, seat: str, n: int) -> str:
 
 # ---------- Markdown helpers ----------
 
-def split_sections(text: str) -> dict[str, str]:
-    """按二级标题切分正文；代码块里的 # 不算标题。"""
-    sections: dict[str, list[str]] = {}
-    current, in_fence = None, False
-    for line in text.splitlines():
-        is_fence = bool(FENCE_RE.match(line))
-        if not in_fence and not is_fence:
-            m = H2_RE.match(line)
-            if m:
-                current = m.group(1).strip()
-                sections.setdefault(current, [])
-                continue
-        if is_fence:
-            in_fence = not in_fence
-        if current is not None:
-            sections[current].append(line)
-    return {k: "\n".join(v).strip() for k, v in sections.items()}
-
-
 def last_line(text: str) -> str:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     return lines[-1].strip("*` ") if lines else ""
@@ -140,18 +121,6 @@ def strip_end(text: str) -> str:
     if lines and lines[-1].strip("*` ").startswith("<<<END "):
         lines = lines[:-1]
     return "\n".join(lines).rstrip()
-
-
-def demote(text: str) -> str:
-    """标题全部降一级，嵌进终稿时层级不乱。"""
-    out, in_fence = [], False
-    for line in text.splitlines():
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-        elif not in_fence and re.match(r"^#{1,5}\s", line):
-            line = "#" + line
-        out.append(line)
-    return "\n".join(out)
 
 
 def sections_of(path: Path) -> dict[str, str]:

@@ -24,6 +24,14 @@ SETTINGS = {
 
 
 class RoundtableTest(unittest.TestCase):
+    def test_vendor_mentions_boundaries(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("plustest_rt", SKILL / "scripts" / "rt.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.vendor_mentions("用 Scopus 搜索，面向 anthropic 的问题", "Anthropic"), [])
+        self.assertEqual(module.vendor_mentions("我是Codex，比较 Claude 和 Gemini。", "Claude"), ["Codex", "Gemini"])
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.ws = self.tmp / "ws"
@@ -88,11 +96,15 @@ class RoundtableTest(unittest.TestCase):
         self.assertIn("你另外负责风险审查：", task("E"))
         self.assertIn("你另外负责使用者视角：", task("F"))
 
-    def test_digest_skeleton_scales_past_three(self):
+    def load_rt(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location(f"rt_{id(self)}", self.script)
         rt = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rt)
+        return rt
+
+    def test_digest_skeleton_scales_past_three(self):
+        rt = self.load_rt()
         self.assertIn("### 三方一致", rt.digest_skeleton(3))
         for n in (4, 5, 6):
             text = rt.digest_skeleton(n)
@@ -192,6 +204,40 @@ class RoundtableTest(unittest.TestCase):
         self.assertIn("运行情况：第2轮 B 重试过一次；第3轮 B 未完成：quota", reply)
         self.assertIn("本场已完成", self.rt("status", self.rel))
         self.assertIn("没有未完成的场次", self.rt("status"))
+
+    def test_forward_fenced_example(self):
+        rt = self.load_rt()
+        body = "````text\n```\n## 修改记录\n不要丢失本行\n```\n````"
+        text = f"## 结论\n示例\n## 完整回答\n{body}\n## 修改记录\n编辑"
+        forwarded = rt.answer_body(text)
+        self.assertEqual(forwarded, f"## 结论\n\n示例\n\n## 完整回答\n\n{body}")
+        self.assertEqual(rt.split_sections(text)["修改记录"], "编辑")
+        self.assertEqual(rt.demote(forwarded), f"### 结论\n\n示例\n\n### 完整回答\n\n{body}")
+
+    def test_invalid_fence_openers_leave_process_headings_visible(self):
+        rt = self.load_rt()
+        for line in ("    ```md", "\t~~~", "```a`b", "~~"):
+            with self.subTest(line=line):
+                text = f"## 完整回答\r\n\r\n{line}\r\n## 修改记录：\r\n编辑\r\n## 关键依据\r\n甲"
+                self.assertEqual(rt.split_sections(text).get("修改记录"), "编辑")
+                body = rt.answer_body(text)
+                self.assertEqual(body, f"## 完整回答\n\n{line}\n\n## 关键依据\n\n甲")
+                self.assertEqual(rt.demote(body), f"### 完整回答\n\n{line}\n\n### 关键依据\n\n甲")
+
+    def test_fenced_headings_cannot_supply_required_sections(self):
+        rt = self.load_rt()
+        path = self.tmp / "answer.md"
+        end = "<<<END example A R1>>>"
+        example = "~~~~\n```\n## 关键依据\n示例\n## 不确定与前提\n未知\n## 修改记录\n代码\n```"
+        for suffix in (f"\n~~~~\n{end}", ""):
+            with self.subTest(suffix=suffix):
+                text = f"## 结论\n甲\n## 完整回答\n{example}{suffix}"
+                path.write_text(text, encoding="utf-8")
+                issues = rt.validate_answer(path, end, R1)
+                self.assertIn("缺少「关键依据」一节", issues)
+                self.assertIn("缺少「不确定与前提」一节", issues)
+                self.assertEqual("缺结束标记（没写完）" in issues, not suffix)
+                self.assertIn(example, rt.answer_body(text))
 
     def test_code_blocks_and_heading_variants(self):
         self.start("--rounds", "1")

@@ -591,6 +591,7 @@ def _resolve_file(run_dir, f):
 def run(run_dir, files=(), out=None, allow_hosts=(), allow_roots=(), bases=(), round_n=None):
     run_dir, run_id = common.run_paths(run_dir)
     run_rec = common.load_run(run_dir, required=False)
+    common.require_active(run_rec)
     rels = []
     if round_n is not None:
         if not run_rec:

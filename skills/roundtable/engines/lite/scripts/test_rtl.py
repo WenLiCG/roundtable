@@ -42,9 +42,11 @@ class LiteTest(unittest.TestCase):
             {"reference":1,"status":"同意","reason":"结论一样","differences":[],"style":[]},
             {"reference":2,"status":"部分同意","reason":"预算不同","differences":[{"category":"关键条件/依据","detail":"预算不同"}],"style":[]}], ensure_ascii=False)
         self.rtl.INBOUND = self.tmp / "inbound"
+        self.real_call_model = self.rtl.call_model
         self.rtl.call_model = self.fake_model
         self.rtl.inject_message = lambda key, text, attempts=5: self.injected.append((key, text)) or True
         self.rtl.send_part = lambda key, text: ("confirmed", {"messageId":str(self.injected.append((key,text)) or len(self.injected))})
+        self.real_launch = self.rtl.launch
         self.rtl.launch = self.launched.append
         quiet_log = self.rtl.log
 
@@ -120,6 +122,38 @@ class LiteTest(unittest.TestCase):
             self.rtl.run_all(run)  # 已完成的场次不会重跑
         self.assertEqual(len(self.calls), before)
 
+    def test_failed_or_empty_call_is_retried_once(self):
+        rtl = self.rtl
+        rtl.call_model = self.real_call_model
+        rtl.openclaw_bin = lambda: "openclaw"
+        prompt = self.new() / "tasks/r1-A.md"
+        for outcome in (rtl.subprocess.TimeoutExpired("openclaw", 1),
+                        SimpleNamespace(returncode=0, stdout="", stderr=""),
+                        SimpleNamespace(returncode=0, stdout="null", stderr=""),
+                        SimpleNamespace(returncode=0, stdout="{broken", stderr=""),
+                        SimpleNamespace(returncode=1, stdout="", stderr="lost receipt")):
+            with self.subTest(outcome=outcome), patch.object(rtl.subprocess, "run", side_effect=[outcome, outcome]) as call:
+                result = rtl.ask_seat("p/m", prompt, 1)
+                self.assertEqual(call.call_count, 2)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["attempts"], 2)
+
+    def test_each_agent_call_gets_a_private_workdir(self):
+        rtl = self.rtl
+        rtl.openclaw_bin = lambda: "openclaw"
+        cwd = []
+        def invoke(cmd, **kw):
+            folder = Path(kw["cwd"])
+            self.assertTrue(folder.is_dir())
+            self.assertEqual(cmd[cmd.index("--cwd") + 1], str(folder))
+            cwd.append(folder)
+            return SimpleNamespace(returncode=0, stdout='{"ok":true,"final":"ok"}', stderr="")
+        with patch.object(rtl.subprocess, "run", side_effect=invoke):
+            for run in (self.new(), self.new()):
+                for seat in "AB":
+                    self.real_call_model("p/m", run / f"tasks/r1-{seat}.md", 1)
+        self.assertEqual(len(set(cwd)), 4)
+
     def test_seat_dropped_after_failed_retry(self):
         self.failures = {"r1-C": 2, "r2-B": 1}
         run = self.new()
@@ -157,6 +191,36 @@ class LiteTest(unittest.TestCase):
         self.rtl.run_all(run)
         self.assertEqual(len([c for c in self.calls if c.startswith("r1")]), 3)
         self.assertEqual(len([c for c in self.calls if c.startswith("r2")]), 3)
+
+    def test_forward_fenced_example(self):
+        body = "````text\n```\n## 本轮修改\n不要丢失本行\n```\n````"
+        text = f"## 结论\n示例\n## 完整回答\n{body}\n## 本轮修改\n编辑"
+        forwarded = self.rtl.forward_text(text)
+        self.assertEqual(forwarded, f"## 结论\n\n示例\n\n## 完整回答\n\n{body}")
+        self.assertEqual(self.rtl.parse_answer(text)["本轮修改"], "编辑")
+        self.assertEqual(self.rtl.demote(forwarded), f"### 结论\n\n示例\n\n### 完整回答\n\n{body}")
+
+    def test_indented_fence_boundaries(self):
+        for inner in ("~~~", "````", "~~~~ text", "    ~~~~", "\t~~~~", "~~~~\u00a0"):
+            with self.subTest(inner=inner):
+                code = f"   ~~~~md `text`\n{inner}\n## 本轮修改\n代码\n  ~~~~~ \t"
+                text = f"## 完整回答\n\n{code}\n# 正文\n## 本轮修改：\n编辑".replace("\n", "\r\n")
+                forwarded = self.rtl.forward_text(text)
+                self.assertEqual(forwarded, f"## 完整回答\n\n{code}\n# 正文")
+                self.assertEqual(self.rtl.demote(forwarded), f"### 完整回答\n\n{code}\n## 正文")
+                self.assertEqual(self.rtl.parse_answer(text)["本轮修改"], "编辑")
+
+    def test_unclosed_fence_cannot_supply_missing_answer(self):
+        body = "示例\n````\n```\n## 完整回答\n代码\n## 本轮修改\n仍是代码"
+        text = f"## 结论\n{body}"
+        self.assertEqual(self.rtl.parse_answer(text), {"结论": body, "完整回答": "", "本轮修改": ""})
+        self.assertEqual(self.rtl.demote(text), f"### 结论\n{body}")
+
+    def test_unstructured_answer_keeps_fence_indentation(self):
+        text = "    ```md\n# 正文标题"
+        forwarded = self.rtl.forward_text(text)
+        self.assertEqual(forwarded, f"## 完整回答\n\n{text}")
+        self.assertEqual(self.rtl.demote(forwarded), "### 完整回答\n\n    ```md\n## 正文标题")
 
     def test_parse_answer_and_stance(self):
         rtl = self.rtl
@@ -277,6 +341,162 @@ class LiteTest(unittest.TestCase):
         self.assertEqual("".join(texts[1:-1]), report["answers"][0])
         self.assertTrue(texts[-1].endswith("</details>"))
 
+    def test_uncertain_launcher_must_not_clobber_running_worker(self):
+        rtl = self.rtl
+        run = self.new()
+        def started(*args, **kw):
+            data = rtl.load_run(run)
+            data["status"] = "running"
+            data["state"]["1"] = {"A": {"ok": False, "refs": []}}
+            rtl.save_run(run, data)
+            return SimpleNamespace(returncode=1)
+        with patch.object(rtl.shutil, "which", return_value="systemd-run"), \
+                patch.object(rtl.subprocess, "run", side_effect=started), \
+                patch.object(rtl.subprocess, "Popen") as start:
+            self.real_launch(run)
+        start.assert_not_called()
+        self.assertEqual(rtl.load_run(run)["status"], "running")
+        self.assertIn("1", rtl.load_run(run)["state"])
+
+    def test_cancel_wins_race_with_worker_error_and_resume(self):
+        rtl = self.rtl
+        run = self.new()
+        def interrupted(*args):
+            rtl.main(["cancel", "--session-key", KEY])
+            raise RuntimeError("child exited after stop")
+        with redirect_stdout(io.StringIO()), patch.object(rtl, "run_round", interrupted):
+            try:
+                rtl.run_all(run)
+            except RuntimeError:
+                pass
+        self.assertEqual(rtl.load_run(run)["status"], "cancelled")
+        with redirect_stdout(io.StringIO()):
+            rtl.run_all(run)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.injected, [])
+
+    def test_cancel_between_rounds_suppresses_progress_and_final(self):
+        rtl = self.rtl
+        run = self.new()
+        original = rtl.run_round
+        def stopped(*args):
+            original(*args)
+            rtl.main(["cancel", "--session-key", KEY])
+        with redirect_stdout(io.StringIO()), patch.object(rtl, "run_round", stopped):
+            rtl.run_all(run)
+        self.assertEqual(rtl.load_run(run)["status"], "cancelled")
+        self.assertCountEqual(self.calls, ["r1-A", "r1-B", "r1-C"])
+        self.assertEqual(self.injected, [])
+
+    def test_lite_unit_probe_handles_service_and_bus_states(self):
+        rtl = self.rtl
+        run = self.new()
+        data = {"status": "running", "unit": f"rtl-{run.name}"}
+        for rc, alive in ((0, True), (3, False), (4, False), (1, True)):
+            with patch.object(rtl.subprocess, "run", return_value=SimpleNamespace(returncode=rc)):
+                self.assertEqual(rtl.is_alive(run, data), alive)
+        with patch.object(rtl.subprocess, "run", side_effect=OSError("bus missing")):
+            self.assertTrue(rtl.is_alive(run, data))
+
+    def test_foreground_resume_outlives_original_unit(self):
+        rtl, run = self.rtl, self.new(rounds=1)
+        data = rtl.load_run(run)
+        data.update(status="running", unit=f"rtl-{run.name}")
+        rtl.save_run(run, data)
+        run_round = rtl.run_round
+
+        def during_resume(*args):
+            self.assertFalse(rtl.run_state.finished("lite", run, rtl.load_run(run)))
+            err = io.StringIO()
+            with self.assertRaises(SystemExit), redirect_stderr(err):
+                rtl.main(["start", "--session-key", KEY])
+            self.assertIn("已有一场讨论在进行", err.getvalue())
+            run_round(*args)
+
+        with patch.object(rtl.subprocess, "run", return_value=SimpleNamespace(returncode=3)), \
+                patch.object(rtl, "run_round", during_resume):
+            rtl.main(["run", str(run)])
+        self.assertEqual(self.launched, [])
+
+    def test_cancel_persisted_before_unit_stop(self):
+        rtl = self.rtl
+        run = self.new()
+        data = rtl.load_run(run)
+        data["unit"] = "rtl-" + run.name
+        rtl.save_run(run, data)
+        seen = []
+        def stop(*args, **kw):
+            seen.append(rtl.load_run(run)["status"])
+            return SimpleNamespace(returncode=0)
+        with redirect_stdout(io.StringIO()), patch.object(rtl.subprocess, "run", side_effect=stop):
+            rtl.main(["cancel", "--session-key", KEY])
+        self.assertEqual(seen, ["cancelled"])
+
+    def test_cancel_never_signals_unverified_process_group(self):
+        rtl = self.rtl
+        run = self.new()
+        (run / "pid").write_text("0")
+        with redirect_stdout(io.StringIO()), patch.object(rtl.os, "killpg") as kill:
+            rtl.main(["cancel", "--session-key", KEY])
+        kill.assert_not_called()
+        self.assertEqual(rtl.load_run(run)["status"], "cancelled")
+
+    def test_sigterm_does_not_notify_failure(self):
+        rtl = self.rtl
+        run = self.new()
+        previous = rtl.signal.getsignal(rtl.signal.SIGTERM)
+        def terminate(*args):
+            handler = rtl.signal.getsignal(rtl.signal.SIGTERM)
+            if handler != previous and callable(handler):
+                handler(rtl.signal.SIGTERM, None)
+            raise RuntimeError("terminated")
+        with patch.object(rtl, "run_round", terminate):
+            try:
+                rtl.main(["run", str(run)])
+            except RuntimeError:
+                pass
+        self.assertEqual(rtl.signal.getsignal(rtl.signal.SIGTERM), previous)
+        self.assertEqual(rtl.load_run(run)["status"], "cancelled")
+        self.assertEqual(self.injected, [])
+
+    def test_resume_completes_interrupted_calls_only(self):
+        rtl = self.rtl
+        for phase in ("round", "stance"):
+            with self.subTest(phase=phase):
+                run = self.new(rounds=1)
+                data = rtl.load_run(run)
+                rtl.run_round(run, data, 1)
+                if phase == "round":  # A 的调用在写回结果前中断
+                    data["state"]["1"]["A"] = {"ok": False, "refs": []}
+                else:
+                    data["stance"]["A"] = {"done": False, "refs": ["B", "C"]}
+                data["status"] = "running"
+                rtl.save_run(run, data)
+                self.calls.clear()
+                rtl.run_all(run)
+                self.assertEqual([c for c in self.calls if c.startswith("r1")], ["r1-A"] if phase == "round" else [])
+                self.assertIn("stance-A", self.calls)
+                self.assertEqual(rtl.load_run(run)["status"], "done")
+
+    def test_failed_run_can_be_resumed(self):
+        rtl = self.rtl
+        self.failures = {f"r1-{s}": 2 for s in "ABC"}
+        run = self.new(rounds=1)
+        with self.assertRaises(RuntimeError):
+            rtl.run_all(run)
+        self.assertEqual(rtl.load_run(run)["status"], "failed")
+        data = rtl.run_all(run)
+        self.assertEqual((data["status"], data["error"]), ("done", None))
+
+    def test_concurrent_resume_does_not_dispatch(self):
+        rtl = self.rtl
+        run = self.new()
+        with (run / "worker.lock").open("a") as lock:
+            rtl.fcntl.flock(lock, rtl.fcntl.LOCK_EX)
+            with redirect_stdout(io.StringIO()):
+                rtl.run_all(run)
+        self.assertEqual(self.calls, [])
+
     def test_status_and_cancel(self):
         rtl = self.rtl
         run = self.new()
@@ -379,6 +599,7 @@ class LiteTest(unittest.TestCase):
     def test_gateway_rejections_require_proven_preflight_failure(self):
         spec = importlib.util.spec_from_file_location("gateway_probe", SKILL / "scripts/rtl.py")
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        module.openclaw_bin = lambda: "openclaw"  # The subprocess itself is mocked below.
         for error, expected in (
             ({"type":"gateway_request_error","code":"INVALID_REQUEST","message":"append threw after write"}, "unknown"),
             ({"type":"gateway_request_error","code":"INVALID_REQUEST","message":"session not found"}, "failed"),
