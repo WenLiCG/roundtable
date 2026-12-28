@@ -653,8 +653,8 @@ def stance_reasons(data: dict, finals: dict) -> list[str]:
             def seat_of(m):
                 i = int(m[1])
                 return f"答案 {refs[i - 1]}" if 1 <= i <= len(refs) else m[0]
-            # “参考 2 篇文档”里的“参考”是动词，不是席位编号
-            return re.sub(r"参考\s*(\d+)(?![\d\s]*(?:篇|份|个|条(?!件)))", seat_of, " ".join(text.split()))
+            # “参考 2 篇文档”里的“参考”是动词，不是席位编号；“参考 1 篇幅更长”仍是在说席位
+            return re.sub(r"参考\s*(\d+)(?![\d\s]*(?:篇(?!幅)|份(?!量)|个(?![别人])|条(?![件理])))", seat_of, " ".join(text.split()))
 
         for y in seats:
             v = views[x].get(y)

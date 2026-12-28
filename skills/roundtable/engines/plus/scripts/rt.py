@@ -747,7 +747,7 @@ def cmd_finish(a) -> None:
               "", f"完整记录：`{run_rel(run)}/final.md`"]
     reply_text = "\n".join(reply).rstrip() + "\n"
     if getattr(a, "summary_only", False):
-        reply_text = "\n".join(reply[:1] + ["", digest, "", f"{'三份' if len(latest) == 3 else str(len(latest)) + '份'}全文见附件 final.md。"] + (["", "运行情况：" + "；".join(notes)] if notes else [])) + "\n"
+        reply_text = "\n".join(reply[:1] + ["", digest, "", f"{'三份' if len(latest) == 3 else f'{len(latest)} 份'}全文见附件 final.md。"] + (["", "运行情况：" + "；".join(notes)] if notes else [])) + "\n"
     checks = length.measure(digest, constraints_of(data), "digest") + length.measure(reply_text, constraints_of(data), "final_reply")
     data["delivery_length"] = checks
     failed = [r for r in checks if r["kind"] == "hard" and not r["met"]]
