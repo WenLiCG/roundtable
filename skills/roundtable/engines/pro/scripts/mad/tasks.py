@@ -360,6 +360,19 @@ def _spec(run_dir, run, task_id, opts):
     limits, deliverable = s["limits"], run["deliverable"]
     seats = s["seats"]
     absp = lambda rel: os.path.join(run_dir, rel)
+
+    def draft_inputs(seat, through):
+        """本席最后一份完整稿，以及从那以后交过的修订清单。"""
+        revisions = []
+        for k in range(through, -1, -1):
+            draft = absp(f"r{k}/{seat}-draft.md")
+            if os.path.exists(draft):
+                return draft, revisions[::-1]
+            path = absp(f"r{k}/{seat}.md")
+            if os.path.exists(path):
+                revisions.append(path)
+        raise UsageError(f"找不到席位 {seat} 之前的完整草稿")
+
     prob = common.problem_path(run_dir, run)
     spec = {"kind": None, "seat": None, "round": None, "outputs": [], "vars": {}, "templates": []}
     helper_lim = limits.get("helper", {"R0": 12, "debate": 6})
@@ -439,6 +452,10 @@ def _spec(run_dir, run, task_id, opts):
             if seat in rnd.get("lite", []):
                 extra.append("- 说明：你收到的是精简台账（只含与争议相关的条目）")
             prev_round = last_accepted_round(run, seat)
+            if draft:
+                base, revisions = draft_inputs(seat, n - 1)
+                extra.append(f"- 本席完整底稿：{base}")
+                extra.extend(f"- 早先的修订清单：{path}" for path in revisions[:-1])  # 上一轮已经单列
             next_p = prev_claim_max(run_dir, seat, n) + 1
             spec["templates"] = ["shared.md", f"seat-{seat}.md", "debate.md"]
             revision = ("非产出型写“不适用”" if not deliverable else
@@ -461,15 +478,12 @@ def _spec(run_dir, run, task_id, opts):
             raise UsageError("该席位最后一份稿件是 R0，R0 已含完整草稿，不需要终稿整理")
         if os.path.exists(absp(f"r{n}/{seat}-draft.md")):
             raise UsageError(f"r{n}/{seat}-draft.md 已存在：该席位最后一轮已交完整草稿，不需要终稿整理")
-        base = max((k for k in range(n) if os.path.exists(absp(f"r{k}/{seat}-draft.md"))), default=None)
-        if base is None:
-            raise UsageError(f"找不到席位 {seat} 之前的完整草稿")
-        revisions = [absp(f"r{k}/{seat}.md") for k in range(base + 1, n + 1) if os.path.exists(absp(f"r{k}/{seat}.md"))]
+        base, revisions = draft_inputs(seat, n)
         out = {"rel": f"r{n}/{seat}-draft.md", "end": common.end_marker(rid, seat, f"R{n} 草稿"), "sections": []}
         spec.update(kind="finalize", seat=seat, round=n, model=seats[seat], limit=0, role=seat, stage=f"R{n} 草稿",
                     templates=["shared.md", f"seat-{seat}.md", "finalize.md"], search="不需要检索", outputs=[out],
                     role_desc=f"席位 {seat}（终稿整理）")
-        spec["vars"] = {"STAGE": f"R{n} 终稿整理", "N": n, "BASE_DRAFT": absp(f"r{base}/{seat}-draft.md"),
+        spec["vars"] = {"STAGE": f"R{n} 终稿整理", "N": n, "BASE_DRAFT": base,
                         "REVISION_FILES": "；".join(revisions), "LEDGER_PATH": absp("ledger.md")}
         spec["draft"] = out
     elif m.group("vk"):
@@ -782,11 +796,8 @@ def check_attempt_files(run_dir, run, task_id, a):
 
 
 def review_conclusion(text):
-    body = common.strip_md(common.section(text, "结论") or "")
-    for word in REVIEW_VERDICTS:
-        if word in body:
-            return word
-    return None
+    label = common.marker_norm(common.section(common.body_without_end(text), "结论"))
+    return label if label in REVIEW_VERDICTS else None
 
 
 def cmd_accept(run_dir, task_id):

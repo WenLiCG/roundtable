@@ -243,7 +243,7 @@ class RoundtableTest(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 text = f"## 结论\n甲\n## 完整回答\n{example}{suffix}"
                 path.write_text(text, encoding="utf-8")
-                issues = rt.validate_answer(path, end, R1)
+                _, _, issues = rt.validate_answer(path, end, R1)
                 self.assertIn("缺少「关键依据」一节", issues)
                 self.assertIn("缺少「不确定与前提」一节", issues)
                 self.assertEqual("缺结束标记（没写完）" in issues, not suffix)

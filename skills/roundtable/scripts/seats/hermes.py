@@ -16,10 +16,10 @@ MODELS = {"xai-oauth": (("grok-4.6", "Grok 4.6"), ("grok-4.5", "Grok 4.5"))}
 def call(model, prompt, run):
     provider, _, name = model.partition("/")
     usage = Path(run.cwd, "usage.json")
-    # -t web 只给联网工具；--ignore-rules 不带入本机的记忆、AGENTS.md 和人设。
+    # 不检索时只给本轮待办工具；不传 -t 会加载默认工具。--ignore-rules 不带入本机的记忆、AGENTS.md 和人设。
     # 不要加 --source：回合在网关里执行，只有默认的一次性会话会在本进程被停掉时一起中断，其他来源会继续生成。
     proc = run(["hermes", "--usage-file", str(usage), "chat", "--query-file", "-", "--format", "stream-json", "--ignore-rules",
-                "-t", "web", "--reasoning", "high", "--provider", provider, "-m", name], stdin=prompt)
+                "-t", "web" if run.web else "todo", "--reasoning", "high", "--provider", provider, "-m", name], stdin=prompt)
     result = next((e for e in events(proc) if e.get("type") == "result"), {})
     if proc.returncode or result.get("exit_code") != 0 or result.get("error"):
         raise SeatError(result.get("error") or tail(proc))

@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-from . import common
+from . import common, tasks
 from .common import UsageError
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -318,6 +318,11 @@ def cache_dir_for(run_id):
     return os.path.join(common.HOST_DIR, "cache", run_id)
 
 
+def web_cache(run):
+    """只分析本机材料时，不查网页，也不读网页缓存。"""
+    return cache_dir_for(run["run_id"]) if tasks.retrieval_required(run) else None
+
+
 def _cache_index(cache_dir):
     entries = {}
     for line in (common.read(os.path.join(cache_dir, "index.jsonl"), "") or "").splitlines():
@@ -397,20 +402,18 @@ def fetch_url(url, cache_dir, allow_hosts=()):
     raise FetchError(last)
 
 
-def default_roots(run_dir=None):
+def default_roots(run_dir, run):
     """授权的本机资料目录：OpenClaw 文档，以及问题包“参考资料”里列出的路径。"""
     roots = []
     for pat in (os.path.expanduser("~/.openclaw/tools/*/lib/node_modules/openclaw/docs"),
                 "/usr/lib/node_modules/openclaw/docs", "/usr/local/lib/node_modules/openclaw/docs"):
         roots += [p for p in glob.glob(pat) if os.path.isdir(p)]
-    if run_dir:
-        run = common.load_run(run_dir)
-        prob = common.read(common.problem_path(run_dir, run), "") or ""
-        refs = common.section(prob, "参考资料") or ""
-        for p in PATH_RE.findall(refs):
-            p = p.rstrip(".,;:")
-            if os.path.exists(p):
-                roots.append(p)
+    prob = common.read(common.problem_path(run_dir, run), "") or ""
+    refs = common.section(prob, "参考资料") or ""
+    for p in PATH_RE.findall(refs):
+        p = p.rstrip(".,;:")
+        if os.path.exists(p):
+            roots.append(p)
     return roots
 
 
@@ -475,6 +478,8 @@ def load_source(src, run_dir, roots, allow_hosts, cache_dir):
             real, why = resolve_local(src, roots, run_dir)
             return (Page(load_local(real), "本机文件"), "") if real else (None, why)
         if src.startswith(("http://", "https://")):
+            if cache_dir is None:
+                return None, "本场不做外部检索，请用所给材料核对"
             page = fetch_url(src, cache_dir, allow_hosts)
             return page, ""
         return None, "来源既不是网址也不是本机绝对路径"
@@ -530,10 +535,11 @@ def _resolve_file(run_dir, f):
 
 
 def run(run_dir, files=(), allow_hosts=(), allow_roots=(), round_n=None):
-    run_dir, run_id = common.run_paths(run_dir)
+    run_dir, _ = common.run_paths(run_dir)
+    run_rec = common.load_run(run_dir)
     rels = []
     if round_n is not None:
-        rels = accepted_evidence_files(common.load_run(run_dir), round_n)
+        rels = accepted_evidence_files(run_rec, round_n)
         if not rels:
             raise UsageError(f"第 {round_n} 轮还没有通过验收的证据文件")
     paths = [_resolve_file(run_dir, f) for f in list(rels) + list(files or [])]
@@ -541,7 +547,7 @@ def run(run_dir, files=(), allow_hosts=(), allow_roots=(), round_n=None):
         raise UsageError("要给出证据文件，或用 --round N 核对该轮全部已验收的证据文件")
     stem = f"r{round_n}" if round_n is not None else "quotes-" + os.path.splitext(os.path.basename(paths[0]))[0]
     out = os.path.join(run_dir, "verify", f"{stem}.md")
-    roots = default_roots(run_dir) + list(allow_roots)
+    roots = default_roots(run_dir, run_rec) + list(allow_roots)
     all_rows, errors, shown, per_file = [], [], {}, {}
     for p in paths:
         label = os.path.relpath(p, run_dir) if p.startswith(run_dir + os.sep) else os.path.basename(p)
@@ -551,7 +557,7 @@ def run(run_dir, files=(), allow_hosts=(), allow_roots=(), round_n=None):
         all_rows += rows
         errors += [(label,) + e for e in errs]
         per_file[label] = {"sha256": common.sha256_file(p), "rows": len(rows), "errors": len(errs)}
-    results = check_rows(all_rows, run_dir, roots, allow_hosts, cache_dir_for(run_id))
+    results = check_rows(all_rows, run_dir, roots, allow_hosts, web_cache(run_rec))
     counts = {k: 0 for k in "✓≈✗!—"}
     lines = ["| 编号 | 来源稿 | 结果 | 说明 | 命中处上下文 | 来源 |", "|---|---|---|---|---|---|"]
     for r, mark, note, ctx in results:
@@ -570,7 +576,6 @@ def run(run_dir, files=(), allow_hosts=(), allow_roots=(), round_n=None):
         report += [f"- {label} 第 {ln} 行 {eid}：{msg}" for label, ln, eid, msg in errors]
     text = "\n".join(report) + "\n"
     common.write_atomic(out, text)
-    run_rec = common.load_run(run_dir)
     run_rec.setdefault("quotes", {})[os.path.relpath(out, run_dir)] = {
         "at": common.now_iso(), "files": per_file, "counts": counts, "errors": len(errors)}
     common.save_run(run_dir, run_rec)

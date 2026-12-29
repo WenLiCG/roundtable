@@ -69,12 +69,12 @@ const gaps = DATA.groups.filter(g => g.unavailable).map(g => `${g.label}：${g.u
 $('gaps').textContent = '问题会发给所选的 AI，用的是本机已登录的账号。' + (gaps.length ? '暂时不可用：' + gaps.join('；') + '。' : '');
 function state() {
   const mode = form.elements.mode.value, rounds = +form.elements.rounds.value, on = rows.filter(r => r.pick.value), n = on.length;
-  const models = on.map(r => r.model), extra = mode === 'pro' ? Object.entries(own).filter(([, r]) => r.pick.value) : [];
-  const bad = [...models, ...extra.map(([, r]) => r.model)].find(m => !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/:-]+$/.test(m));
+  const models = on.map(r => r.model), extra = mode === 'pro' ? Object.entries(own) : [];
+  const bad = [...models, ...extra.filter(([, r]) => r.pick.value).map(([, r]) => r.model)].find(m => !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/:-]+$/.test(m));
   const error = on.length < 2 ? '至少选 2 个 AI' : bad !== undefined ? '手动填写的型号要写成 入口/型号' : new Set(models).size < on.length ? '同一个型号只能选一次' : '';
   const once = models.filter(m => DATA.groups.some(g => m.startsWith(g.route + '/') && g.opens_pages === false)).length + 1; // 同 pro.py 的 expected_calls
   const calls = mode === 'lite' ? n * rounds + n : mode === 'plus' ? n * rounds : rounds > 1 ? `${once + n}–${once + n * rounds}` : once + n;
-  const args = [`--mode ${mode} --rounds ${rounds}`, ...on.map(r => `--seat ${r.seat}=${r.model}`), ...extra.map(([k, r]) => `--${k} ${r.model}`), DATA.args].join(' ');
+  const args = [`--mode ${mode} --rounds ${rounds}`, ...on.map(r => `--seat ${r.seat}=${r.model}`), ...extra.map(([k, r]) => `--${k}=${r.model}`), DATA.args].join(' ');
   return { mode, error, calls, text: '圆桌开始（按 roundtable 技能第 3 步）：' + args };
 }
 function draw() {

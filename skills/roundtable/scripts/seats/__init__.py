@@ -71,8 +71,8 @@ def exit_on_signal() -> None:
 class Runner:
     """交给适配器执行命令：timeout 是秒数，0 表示不限。"""
 
-    def __init__(self, timeout: int, cwd: str | None = None):
-        self.timeout, self.cwd = timeout, cwd
+    def __init__(self, timeout: int, cwd: str | None = None, web: bool = True):
+        self.timeout, self.cwd, self.web = timeout, cwd, web
 
     def __call__(self, argv, stdin="", env=None):
         if not shutil.which(argv[0]):
@@ -90,14 +90,14 @@ class Runner:
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-def ask(model: str, prompt: str, timeout: int) -> dict:
+def ask(model: str, prompt: str, timeout: int, *, web: bool = True) -> dict:
     """调用一次，返回 {ok, text, model, seconds, error}。出什么错都写在 error 里，只算这一席没完成。"""
     started = time.monotonic()
     name, _, rest = model.partition("/") if handles(model) else ("openclaw", "", model)
     text = actual = error = None
     try:
         with tempfile.TemporaryDirectory(prefix="roundtable-seat-") as cwd:
-            text, actual = _module(name).call(rest, prompt, Runner(timeout, cwd))
+            text, actual = _module(name).call(rest, prompt, Runner(timeout, cwd, web))
         if not (text or "").strip():
             raise SeatError("回复为空")
     except Exception as exc:

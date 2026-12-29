@@ -4,7 +4,7 @@
 - 台账：{{LEDGER_PATH}}（含来源家族和证据等级）
 - 上一轮各席立场：{{POSITIONS_PATH}}（含你自己的；你是席位 {{SEAT}}）
 - 争议清单：{{DISPUTES_PATH}}
-- 你上一轮的完整稿：{{OWN_PREV}}
+- 你上一轮的立场与修改意见：{{OWN_PREV}}
 {{EXTRA_INPUTS}}
 如果有缺失或截断，在"输入覆盖"一节写明，不要声称已完整读取。
 

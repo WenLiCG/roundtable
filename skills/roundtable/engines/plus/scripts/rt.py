@@ -137,19 +137,19 @@ def answer_body(text: str) -> str:
     return "\n\n".join(parts)
 
 
-def validate_answer(path: Path, end: str, required: list[str]) -> list[str]:
+def validate_answer(path: Path, end: str, required: list[str]) -> tuple[str, dict, list[str]]:
     if not path.exists():
-        return ["没有交付文件"]
+        return "", {}, ["没有交付文件"]
     text = path.read_text(encoding="utf-8", errors="replace")
     if not text.strip():
-        return ["文件为空"]
+        return text, {}, ["文件为空"]
     issues = []
     if last_line(text) != end:
         issues.append("缺结束标记（没写完）")
-    sections = split_sections(text)
+    sections = split_sections(strip_end(text))
     issues += [f"缺少「{h}」一节" for h in required if h not in sections]
     issues += [f"「{h}」一节为空" for h in ("结论", "完整回答") if h in sections and not sections[h]]
-    return issues
+    return text, sections, issues
 
 
 def vendor_mentions(text: str, question: str) -> list[str]:
@@ -270,11 +270,6 @@ def cmd_constraints(a) -> None:
     print("已保存结构化约束（[] 表示无明确可执行篇幅限制）：" + json.dumps(data["constraints"], ensure_ascii=False))
 
 
-def length_rows(run: Path, data: dict, n: int, seat: str) -> list:
-    path = run / f"r{n}" / f"{seat}.md"
-    return length.measure(sections_of(path).get("完整回答", ""), constraints_of(data))
-
-
 def preserve_compression_original(run: Path, data: dict, n: int, seat: str, st: dict, why: str) -> bool:
     original = st.get("compression_original")
     if not original or not (run / original).exists():
@@ -282,11 +277,11 @@ def preserve_compression_original(run: Path, data: dict, n: int, seat: str, st: 
     path = run / st["out"]
     if path.exists():
         path.replace(path.with_name(f"{seat}.compression-rejected.md"))
-    path.write_text((run / original).read_text(encoding="utf-8"), encoding="utf-8")
+    text = (run / original).read_text(encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
     st.update(st.get("compression_original_metadata", {}))
-    st["answer_count"] = {"version":length.VERSION,"metric":"mixed","count":length.count_text(sections_of(path).get("完整回答", ""))}
-    st.update(status="accepted", accepted_at=now_utc(), problems=[], length=length_rows(run, data, n, seat),
-              length_unmet=True, compression_failure=why)
+    st.update(length.answer_stats(split_sections(strip_end(text)).get("完整回答", ""), constraints_of(data)))
+    st.update(status="accepted", accepted_at=now_utc(), problems=[], length_unmet=True, compression_failure=why)
     print(f"{seat}：压缩重试未满足（{why}），保留原有实质答案并明确未达标")
     return True
 
@@ -383,6 +378,13 @@ def cmd_round(a) -> None:
     template = (TEMPLATES / ("r1.md" if n == 1 else "revise.md")).read_text(encoding="utf-8")
     by_text = data.get("delivery") == "text"  # 席位只回正文，由执行脚本存文件；否则席位自己写文件
     rules = (TEMPLATES / ("rules-text.md" if by_text else "rules.md")).read_text(encoding="utf-8").strip()
+    question = question.strip() + materials.appendix(run)
+    previous = {s: answer_block(s, (run / f"r{n - 1}/{s}.md").read_text(encoding="utf-8"))
+                for s in active_seats(data, n)} if n > 1 else {}
+    constraints = constraints_of(data)
+    rules += "\n" + length.DESCRIPTION + "\n结构化约束：" + json.dumps(constraints, ensure_ascii=False)
+    if constraints:
+        rules += "\n硬上限精确为N，无10%宽限；each_round每轮检查，final中间轮记录、终稿检查。"
     for seat in targets:
         prev = rs.get(seat, {})
         attempt = prev.get("attempt", 0) + 1
@@ -430,20 +432,14 @@ def cmd_round(a) -> None:
             "RETRY_NOTE": retry_note,
             "FOCUS": seat_focus(seat),
             "RULES": rules,
-            "QUESTION": question.strip() + materials.appendix(run),
+            "QUESTION": question,
         }
         if n > 1:
-            prev_dir = run / f"r{n - 1}"
-            values["OWN"] = answer_block(seat, (prev_dir / f"{seat}.md").read_text(encoding="utf-8"))
-            values["PEERS"] = "\n\n".join(
-                answer_block(p, (prev_dir / f"{p}.md").read_text(encoding="utf-8")) for p in order
-            )
-        constraint_note = "\n" + length.DESCRIPTION + "\n结构化约束：" + json.dumps(constraints_of(data), ensure_ascii=False)
-        if n > 1:
-            constraint_note += "\n上一版完整回答计数：" + length.feedback(sections_of(run / f"r{n-1}" / f"{seat}.md").get("完整回答", ""), constraints_of(data))
-        if constraints_of(data):
-            constraint_note += "\n硬上限精确为N，无10%宽限；each_round每轮检查，final中间轮记录、终稿检查。"
-        values["RULES"] += constraint_note
+            values["OWN"] = previous[seat]
+            values["PEERS"] = "\n\n".join(previous[p] for p in order)
+            if constraints:
+                rows = round_state(data, n - 1)[seat]["length"]
+                values["RULES"] += "\n上一版完整回答计数：" + length.feedback(rows)
         task_file = run / "tasks" / f"r{n}-{seat}.a{attempt}.md"
         task_file.parent.mkdir(exist_ok=True)
         task_file.write_text(render(template, values).rstrip() + "\n", encoding="utf-8")
@@ -503,14 +499,15 @@ def cmd_check(a) -> None:
     rs = round_state(data, n)
     if not rs:
         die(f"第{n}轮还没有渲染")
-    question = (run / "question.md").read_text(encoding="utf-8")
+    question = (run / "question.md").read_text(encoding="utf-8") + materials.appendix(run)
+    constraints = constraints_of(data)
     required = R1_SECTIONS if n == 1 else REVISE_SECTIONS
     for seat, st in rs.items():
         if st["status"] in ("accepted", "failed"):
             print(f"{seat}：{'通过' if st['status'] == 'accepted' else '未完成（已登记）'}")
             continue
         path = run / st["out"]
-        issues = validate_answer(path, end_marker(data, seat, n), required)
+        text, sections, issues = validate_answer(path, end_marker(data, seat, n), required)
         if issues:
             if preserve_compression_original(run, data, n, seat, st, "；".join(issues)):
                 continue
@@ -518,19 +515,16 @@ def cmd_check(a) -> None:
             left = "可以 --retry 重派一次" if st["attempt"] < 2 else "已重试过，请用 failed 登记"
             print(f"{seat}：不合格：{'；'.join(issues)}。{left}")
             continue
-        text = path.read_text(encoding="utf-8")
-        rows = length_rows(run, data, n, seat)
-        st["length"] = rows
-        st["answer_count"] = {"version":length.VERSION,"metric":"mixed","count":length.count_text(sections_of(path).get("完整回答", ""))}
-        hard = [r for r in rows if r["kind"] == "hard" and not r["met"] and (r["when"] == "each_round" or n == data["rounds"])]
+        st.update(length.answer_stats(sections["完整回答"], constraints))
+        hard = [r for r in st["length"] if r["kind"] == "hard" and not r["met"] and (r["when"] == "each_round" or n == data["rounds"])]
         if hard:
-            if st["attempt"] < 2:
-                st.update(needs_compression=True, problems=["完整回答违反硬上限：" + length.feedback(sections_of(path).get("完整回答", ""), constraints_of(data))])
+            if st["attempt"] < 2 and data.get("constraints_status") != "question":
+                st.update(needs_compression=True, problems=["完整回答违反硬上限：" + length.feedback(st["length"])])
                 print(f"{seat}：不合格：{st['problems'][0]}；使用本席本轮唯一重试压缩")
                 continue
             if preserve_compression_original(run, data, n, seat, st, "仍超过硬上限"):
                 continue
-            st["length_unmet"] = True  # Shared format retry already spent; retain substantive answer.
+            st["length_unmet"] = True  # 从题目识别的上限只报告，不追加压缩调用。
         restored = (st.get("compression_failure") and st.get("compression_original")
                     and (run / st["compression_original"]).is_file()
                     and path.read_bytes() == (run / st["compression_original"]).read_bytes())
@@ -540,17 +534,17 @@ def cmd_check(a) -> None:
             valid_review = (review.get("candidate_hash") == hashlib.sha256(path.read_bytes()).hexdigest()
                             and original.is_file()
                             and review.get("original_hash") == hashlib.sha256(original.read_bytes()).hexdigest())
-            if not valid_review or not sections_of(path).get("压缩声明"):
+            if not valid_review or not sections.get("压缩声明"):
                 st["problems"] = ["需作者压缩声明及主持对照结论、关键条件和关键来源；运行 review-compression"]
                 print(f"{seat}：待检查压缩实质变化；不追加调用，主持运行 review-compression")
                 continue
-            old_sections, new_sections = sections_of(original), sections_of(path)
+            old_sections = sections_of(original)
             protected_changed = [h for h in ("结论", "关键依据", "不确定与前提")
-                                 if re.sub(r"\s+", "", length.visible_text(old_sections.get(h, ""))) != re.sub(r"\s+", "", length.visible_text(new_sections.get(h, "")))]
+                                 if re.sub(r"\s+", "", length.visible_text(old_sections.get(h, ""))) != re.sub(r"\s+", "", length.visible_text(sections.get(h, "")))]
             st["substantive_change"] = review["changed"] or bool(protected_changed)
             st["unreviewed_final_edit"] = st["substantive_change"] and n == data["rounds"]
         st.update(status="accepted", accepted_at=now_utc(), problems=[])
-        names = vendor_mentions(text, question + materials.appendix(run))
+        names = vendor_mentions(text, question)
         note = f"（警告：正文提到 {'、'.join(names)}，可能暴露身份；不阻塞）" if names else ""
         print(f"{seat}：通过{note}" + ("（篇幅未达标，保留实质答案）" if st.get("length_unmet") else ""))
     save_run(run, data)
@@ -618,6 +612,7 @@ def cmd_digest(a) -> None:
     lines.append(f"完成 {done_rounds(data)}/{data['rounds']} 轮。席位：{lineup(data['seats'], sep='，')}")
     lines.append("本文件由脚本从各席答案中摘出；需要上下文时打开 r1/、r2/… 里的原文。")
     lines += ["", "## 各席结论的变化"]
+    finals = {}
     for seat in data["seats"]:
         lines += ["", f"### 答案 {seat}（{short(data['seats'][seat])}，{role_name(seat)}）"]
         for n in range(1, data["rounds"] + 1):
@@ -631,19 +626,20 @@ def cmd_digest(a) -> None:
             lines += ["", f"**第{n}轮结论**", "", sec.get("结论", "（缺）"), "", f"完整回答计数 v{length.VERSION} mixed：{length.count_text(sec.get('完整回答', ''))}"]
             if n > 1:
                 lines += ["", f"**第{n}轮修改记录**", "", sec.get("修改记录", "（缺）")]
-            if n == latest.get(seat) and "仍存在的分歧" in sec:
-                lines += ["", f"**第{n}轮仍存在的分歧**", "", sec["仍存在的分歧"]]
+            if n == latest.get(seat):
+                finals[seat] = sec
+                if "仍存在的分歧" in sec:
+                    lines += ["", f"**第{n}轮仍存在的分歧**", "", sec["仍存在的分歧"]]
     final_round = max(latest.values())
     if final_round > 1:
         lines += ["", f"## 第{final_round}轮提出的意见（针对第{final_round - 1}轮的版本，对方没有机会再回应；"
                       "有些可能已在对方终稿里自行修正，先对照终稿）"]
         for seat, n in latest.items():
             if n == final_round:
-                sec = sections_of(run / f"r{n}" / f"{seat}.md")
+                sec = finals[seat]
                 lines += ["", f"### 答案 {seat} 的意见", "", sec.get("对其他答案的意见", "（缺）")]
     lines += ["", "## 终稿依据里标为「未核实」的条目"]
-    for seat, n in latest.items():
-        sec = sections_of(run / f"r{n}" / f"{seat}.md")
+    for seat, sec in finals.items():
         flagged = [ln.strip() for ln in sec.get("关键依据", "").splitlines() if "未核实" in ln]
         lines += ["", f"- 答案 {seat}：" + ("；".join(flagged) if flagged else "无")]
     lines += ["", "## 缺席、重试与模型回退", ""]

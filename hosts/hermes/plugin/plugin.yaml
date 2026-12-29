@@ -1,6 +1,6 @@
 # 界面放在 ui/ 而不是 desktop/：放在 desktop/ 时 Hermes 会另存一份并默认关闭，要用户再去插件页打开一次。
 name: roundtable-settings
-version: 1.2.0
+version: 1.2.1
 description: 圆桌设置页：选模式、轮数，以及每个角色（包括 Pro 的裁判和终稿复查）用哪个 AI。只保存设置，不调用模型。
 author: WenLiCG
 provides_tools: []

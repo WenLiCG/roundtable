@@ -28,6 +28,23 @@ class DiscussTest(Bench):
         self.assertIn("- 无异常", final)
         self.assertIn(f"已结束，报告：{run}/final.md", self.cmd("status"))
 
+    def test_plus_reports_explicit_answer_limit_without_extra_calls(self):
+        self.question.write_text("选哪种备份？\n每位完整回答不超过 3 字。")
+        run = self.new(rounds=1)
+        self.cmd("run", run)
+        final = self.finish(run)
+        self.assertIn("/3 未满足", final)
+        self.assertIn("/3 未满足", (run / "reply.md").read_text())
+        self.assertNotIn("无异常", final)
+        self.assertIn("A r1 的完整回答", final)
+        self.assertEqual(len(self.log()), 3)
+
+    def test_plus_does_not_guess_who_a_limit_applies_to(self):
+        self.question.write_text("请给出最终建议。\n不超过 3 字。")
+        run = self.new(rounds=1)
+        self.cmd("run", run)
+        self.assertEqual(self.data(run)["constraints"], [])
+
     def test_peers_are_anonymous_and_seats_return_text_only(self):
         run = self.new()
         self.cmd("run", run)
@@ -173,6 +190,9 @@ class DiscussTest(Bench):
         self.assertIn("各方都完成，没有重试、缺席或模型回退", summary)
         self.assertNotIn("份最终答案", summary)
         self.assertIn("全文", (run / "final.md").read_text())
+        with mock.patch.object(discuss.rtl, "minutes_since", return_value=75):
+            self.cmd("run", run)
+        self.assertEqual(summary, (run / "summary.md").read_text())
         self.assertEqual(len(self.log()), 4)
 
     # ---------- 参数与入口 ----------

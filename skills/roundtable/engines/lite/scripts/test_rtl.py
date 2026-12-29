@@ -187,6 +187,15 @@ class LiteTest(unittest.TestCase):
         self.assertEqual(self.rtl.parse_answer(text), {"结论": body, "完整回答": "", "本轮修改": ""})
         self.assertEqual(self.rtl.demote(text), f"### 结论\n{body}")
 
+    def test_body_before_conclusion_survives_forwarding(self):
+        for heading in ("## 完整回答", "### 完整回答", ""):
+            with self.subTest(heading=heading):
+                raw = f"{heading}\n正文约定：保留30天。\n## 结论\n选甲。\n## 本轮修改\n改过了。"
+                forwarded = self.rtl.forward_text(raw)
+                self.assertIn("正文约定：保留30天。", forwarded)
+                self.assertIn("选甲。", forwarded)
+                self.assertNotIn("改过了", forwarded)
+
     def test_unstructured_answer_keeps_fence_indentation(self):
         text = "    ```md\n# 正文标题"
         forwarded = self.rtl.forward_text(text)

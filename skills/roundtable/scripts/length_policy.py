@@ -114,7 +114,7 @@ def normalize_constraints(raw):
     return result
 
 
-def extract_constraint(question):
+def extract_constraint(question, *, require_per_seat=False):
     """Only a single standalone unquoted constraint line; never guess a scope."""
     candidates = []
     candidate_lines = []
@@ -133,16 +133,27 @@ def extract_constraint(question):
     # example/quotation contexts rather than silently applying them per seat.
     if re.search(r"示例|例子|举例|引用|引文|原文|例如|example|quoted?", question, re.I):
         return []
-    if not candidate_lines[0].startswith("每位") and re.search(
-            r"摘要|总结|整条|总共|总计|合计|全文|整份|整篇|每段|第[一二三四五六七八九十0-9]+段|段落|章节|小节|部分|summary|section|total|whole", question, re.I):
+    if not candidate_lines[0].startswith("每位") and (require_per_seat or re.search(
+            r"摘要|总结|整条|总共|总计|合计|全文|整份|整篇|每段|第[一二三四五六七八九十0-9]+段|段落|章节|小节|部分|summary|section|total|whole", question, re.I)):
         return []
-    return candidates
+    return candidates if candidates[0]["limit"] > 0 else []
 
 
 def measure(text, constraints, scope="answer"):
-    return [{**c, "count": count_text(text, c["metric"]), "met": count_text(text, c["metric"]) <= c["limit"], "version": VERSION} for c in constraints if c["scope"] == scope]
+    rows = []
+    for c in constraints:
+        if c["scope"] == scope:
+            count = count_text(text, c["metric"])
+            rows.append({**c, "count": count, "met": count <= c["limit"], "version": VERSION})
+    return rows
 
 
-def feedback(text, constraints, scope="answer"):
-    rows = measure(text, constraints, scope)
+def answer_stats(text, constraints):
+    rows = measure(text, constraints)
+    count = next((r["count"] for r in rows if r["metric"] == "mixed"), None)
+    return {"answer_count": {"version": VERSION, "metric": "mixed", "count": count if count is not None else count_text(text)},
+            "length": rows}
+
+
+def feedback(rows):
     return "；".join(f"{r['kind']} {r['scope']}/{r['when']} {r['metric']}：{r['count']}/{r['limit']}（{'满足' if r['met'] else '未满足'}）" for r in rows)

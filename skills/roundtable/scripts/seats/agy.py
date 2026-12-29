@@ -14,16 +14,16 @@ from . import SeatError, events, quick, tail
 
 OPENS_PAGES = False
 
-# 自定义 agent 的 tools 是白名单，模型只看得到搜索；下面的 deny 是第二道。
+# 自定义 agent 的工具白名单只在需要检索时开放搜索。
 AGENT = """---
 name: roundtable-seat
 description: Roundtable 席位
-tools: [search_web]
+tools: [{tools}]
 excludeDefaultComponents: true
 subagent: false
 ---
 
-按用户给出的任务直接作答，需要时联网搜索。
+按用户给出的任务直接作答。
 """
 SETTINGS = {"useG1Credits": False, "enableTerminalSandbox": True, "permissions": {  # useG1Credits：不用套餐外的付费点数
     "deny": ["command(*)", "read_file(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]}}
@@ -60,7 +60,7 @@ def real_links(text):
 def call(model, prompt, run):
     agent = Path(run.cwd, ".agents/agents/roundtable-seat.md")
     agent.parent.mkdir(parents=True)
-    agent.write_text(AGENT, encoding="utf-8")
+    agent.write_text(AGENT.format(tools="search_web" if run.web else ""), encoding="utf-8")
     # 提示词走标准输入：互审轮的材料可能超过命令行参数的长度上限。
     proc = run(["agy", "--no-server", "--agent", "roundtable-seat", "--settings", json.dumps(SETTINGS), "--disable-slash-commands",
                 "--model", model, "--input-format", "stream-json", "--output-format", "stream-json"],
@@ -73,7 +73,8 @@ def call(model, prompt, run):
             result = event["result"]
     if proc.returncode or result.get("status") != "SUCCESS":
         raise SeatError(result.get("error") or tail(proc))
-    return real_links(result.get("response") or ""), result.get("model") or actual
+    text = result.get("response") or ""
+    return (real_links(text) if run.web else text), result.get("model") or actual
 
 
 def models():

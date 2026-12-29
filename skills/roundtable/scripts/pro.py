@@ -144,16 +144,16 @@ def pages(run: Path, text: str) -> list[str]:
     return [block("网页", url, body) for url, body in bodies.items()]
 
 
-def prompt_for(run: Path, tid: str, attempt: dict) -> str:
-    task, kind = (run / attempt["task_file"]).read_text(encoding="utf-8"), tid.partition("-")[0]
+def prompt_for(run: Path, kind: str, attempt: dict, web: bool) -> str:
+    task = (run / attempt["task_file"]).read_text(encoding="utf-8")
     answering = is_round(kind) or kind == "VERIFY"  # 要查证、引用原文的
     given = run / materials.FOLDER
     shown = [f for f in sorted(run.rglob("*")) if f.is_file() and (mentioned(run, f, task) or given in f.parents and (answering or kind == "REVIEW"))]
     parts, own = [task, *map(attach, shown)], seats.opens_pages(attempt["requested"])
-    if answering and not own:
+    if web and answering and not own:
         packs = [f.read_text(encoding="utf-8") for f in shown if f.parent.name == "packs" or f.name == "pack.md"]
         parts += pages(run, "\n".join([*packs, task if kind == "VERIFY" else ""]))  # 要核验哪个网页，链接写在问题里
-    if not (answering or kind == "HELPER") or not tasks.retrieval_required(load(run)):
+    if not web:
         search = "这个任务不做检索，只看附件。"
     elif own or kind == "HELPER":
         search = "可以联网搜索和打开网页。"
@@ -265,12 +265,14 @@ def play(run: Path, tid: str, sets: dict, say) -> None:
             return
     if tid.startswith("HELPER-") and tid[7:] in settings["seats"]:
         sets = {"MODEL": settings["seats"][tid[7:]], **sets}  # 各席用自己的型号找来源，检索才独立
+    kind = tid.partition("-")[0]
+    web = tasks.retrieval_required(data) and (is_round(kind) or kind in ("HELPER", "VERIFY"))
     for flags in (how, {"force": True}):
         engine(tasks.cmd_task, run, tid, sets, **flags)
         attempt = latest(run, tid)
-        prompt = prompt_for(run, tid, attempt)
+        prompt = prompt_for(run, kind, attempt, web)
         missed = re.findall(rf"(?m)^<<<网页：(\S+)>>>\n{NO_PAGE}", prompt)
-        got = seats.ask(attempt["requested"], prompt, settings["hang_guard_seconds"])
+        got = seats.ask(attempt["requested"], prompt, settings["hang_guard_seconds"], web=web)
         if got["ok"]:
             save(run, attempt, got["text"])
         engine(tasks.cmd_dispatched, run, tid, got["model"] or "未报告", f"{tid}.a{attempt['n']}")

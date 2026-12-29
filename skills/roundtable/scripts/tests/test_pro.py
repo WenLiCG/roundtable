@@ -147,8 +147,45 @@ class ProTest(Bench):
         self.first_round("--offline")
         self.assertIn("预计调用 4–7 次", self.new_output)
         self.assertEqual(sorted(c["kind"] for c in self.log()), ["R0-A", "R0-B", "R0-C"])
+        args = {c["cli"]: c["argv"] for c in self.log()}
+        self.assertIn('web_search="disabled"', args["codex"])
+        self.assertEqual(args["claude"][args["claude"].index("--tools") + 1], "")
         for seat in "AC":
             self.assertIn("这个任务不做检索，只看附件", self.asked(f"R0-{seat}")[0])
+
+    def test_offline_sources_stay_local_even_with_urls(self):
+        run = self.open("--offline", models=LINEUP[1:])
+        self.cmd("batch", run, "R0", faults={"R0-A": ["url"]})
+        report = (run / "verify/r0.md").read_text()
+        self.assertRegex(report, r"(?m)^.*B-E1.*✓|^.*✓.*B-E1")
+        self.assertIn("不做外部检索", report)
+        self.ledger(run)
+        for stage in ("V 核验", "分诊"):
+            self.debate("stage", run, stage, "完成")
+        self.cmd("batch", run, "VERIFY-1", "--set", f"QUESTION=核对 {PAGE} 的上限")
+        self.assertNotIn("<<<网页：", self.asked("VERIFY-1")[0])
+        self.assertIn("不做外部检索", self.debate("judge-input", run, "--sources", "E1", code=2))
+        pro.quotes._check_host.assert_not_called()
+
+    def test_last_round_rewrites_only_its_own_draft(self):
+        run = self.first_round("--offline", "--deliverable", "--fixed", rounds=2)
+        self.second_round(run)
+        prompt, = self.asked("R1-A")
+        self.assertIn("正文甲", prompt)
+        self.assertNotIn("r0/B-draft.md", prompt)
+
+    def test_question_is_not_a_seat_statement(self):
+        raw = "合同约定 A方交货，B方付款。货号 A-E1 的交期如何？"
+        self.question.write_text(raw)
+        run = self.first_round("--offline", rounds=1)
+        self.debate("judge-input", run, "--sources", "E1")
+        self.cmd("batch", run, "JUDGE")
+        self.assertIn(raw, self.asked("JUDGE")[0])
+
+    def test_review_requires_a_complete_label(self):
+        for label in ("可交付", "修改后可交付", "不可交付"):
+            self.assertEqual(pro.tasks.review_conclusion(f"## 结论\n**{label}**。\n"), label)
+        self.assertIsNone(pro.tasks.review_conclusion("## 结论\n目前不满足可交付条件。"))
 
     def test_deliverable_goes_through_merge_and_review(self):
         run = self.first_round("--deliverable", "--type", "技术设计", "--review", "codex/gpt-review", rounds=3)
@@ -205,6 +242,12 @@ class ProTest(Bench):
         self.assertEqual(roles()[0], "hermes")
         self.assertEqual(roles("--judge", "codex/g"), ("codex", "codex/g"))
         self.assertEqual(roles("--judge", "codex/g", "--review", "claude/c"), ("codex", "claude/c"))
+        self.cmd("config", "--mode", "pro", "--rounds", 2, "--seat", "A=codex/g", "--seat", "B=agy/b",
+                 "--judge", "agy/j", "--review", "agy/r")
+        self.assertEqual(roles("--judge=codex/g", "--review="), ("codex", "codex/g"))
+        self.assertEqual(roles("--judge=", "--review=")[0], "hermes")
+        self.assertEqual(roles(), ("agy", "agy/r"))
+        self.cmd("config", "--judge=", "--review=")
         (BIN / "hermes").unlink()
         self.assertEqual(roles()[0], "codex")  # 没有第四家可用，就用第一位讨论者的型号
 

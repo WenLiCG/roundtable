@@ -10,7 +10,7 @@ OFF = ("shell_tool", "unified_exec", "view_image", "apps", "plugins", "hooks", "
 
 def call(model, prompt, run):
     argv = ["codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
-            "--no-subagents", "-s", "read-only", "-m", model, "-c", 'web_search="live"',
+            "--no-subagents", "-s", "read-only", "-m", model, "-c", 'web_search="live"' if run.web else 'web_search="disabled"',
             "-c", 'model_reasoning_effort="high"', "-c", 'forced_login_method="chatgpt"']
     for feature in OFF:
         argv += ["--disable", feature]

@@ -296,8 +296,8 @@ def _evidence_source(run_dir, seat_eid):
     return "", ""
 
 
-def _source_snapshot(run_dir, run_id, url, quote, roots, allow_hosts):
-    page, why = quotes.load_source(url, run_dir, roots, allow_hosts, quotes.cache_dir_for(run_id))
+def _source_snapshot(run_dir, cache_dir, url, quote, roots, allow_hosts):
+    page, why = quotes.load_source(url, run_dir, roots, allow_hosts, cache_dir)
     if page is None:
         return None, why
     text = page.text
@@ -354,7 +354,7 @@ def scan_judge_input(run_dir, run, deliverable, expected_drafts=None):
                 terms.add(m.lower())
                 terms.add(m.split("/")[-1].lower())
     sid_re, ref_res = _seat_id_re(seats), _seat_ref_res(seats)
-    listed = sorted(quotes.default_roots(run_dir), key=len, reverse=True)  # 问题包列出的资料路径各方案都会引用，不是身份线索
+    listed = sorted(quotes.default_roots(run_dir, run), key=len, reverse=True)  # 问题包列出的资料路径各方案都会引用，不是身份线索
     for f in sorted(files):
         if not ALLOWED_JUDGE_FILES.match(f):
             out.append(("FAIL" if common.is_attempt_file(f) or re.search(r"(?i)map|seat|席位", f) else "WARN",
@@ -364,6 +364,8 @@ def scan_judge_input(run_dir, run, deliverable, expected_drafts=None):
             out.append(("FAIL", f"judge-input/{f} 含有方案与席位的对应关系"))
         if f.startswith("sources/"):
             continue  # 第三方原文，不按席位写法检查
+        if f == "problem.md":
+            text = common.remove_section(text, "原始问题")
         hits = sorted({m.group(0) for m in sid_re.finditer(text)})
         if hits:
             out.append(("FAIL", f"judge-input/{f} 残留席位编号：{'、'.join(hits[:8])}"))
@@ -455,7 +457,14 @@ def cmd_judge_input(run_dir, sources=(), seed=None, redact=(), allow_roots=(), a
         prob = common.remove_section(prob, "运行设置")
         changes.append("problem.md：删除“运行设置”一节（运行参数只给主持看）")
     prob = re.sub(r"(?m)^# 问题包.*$", "# 问题包", prob)
-    common.write_atomic(os.path.join(jdir, "problem.md"), _anonymize(prob, seats, ev, cl, opt, unmapped, stats))
+    # 原始问题里的 A方、A-E1 等是用户的文字，不代表发言席位。
+    question = common.section(prob, "原始问题")
+    if question is not None:
+        prob = common.replace_section(prob, "原始问题", "")
+    prob = _anonymize(prob, seats, ev, cl, opt, unmapped, stats)
+    if question is not None:
+        prob = common.replace_section(prob, "原始问题", question)
+    common.write_atomic(os.path.join(jdir, "problem.md"), prob)
     led = _rename_seat_columns(_strip_ledger_heads(ledger, seats), opt)
     led = re.sub(r"(?m)^# 台账.*$", "# 台账", led)
     common.write_atomic(os.path.join(jdir, "ledger.md"), _anonymize(led, seats, ev, cl, opt, unmapped, stats) + "\n")
@@ -495,7 +504,7 @@ def cmd_judge_input(run_dir, sources=(), seed=None, redact=(), allow_roots=(), a
         changes.append(f"主持删除“{text}”{count} 处（换成{REDACTED}）" if count else f"要删除的“{text}”没有出现")
     rev = {g: s for s, g in ev.items()}
     ledger_ev, _ = _ledger_rows(ledger)
-    roots = quotes.default_roots(run_dir) + list(allow_roots)
+    roots = quotes.default_roots(run_dir, run) + list(allow_roots)
     for i, item in enumerate([x.strip() for x in sources if x.strip()], 1):
         gid, _, explicit = item.partition("=")
         gid = gid.strip()
@@ -516,7 +525,7 @@ def cmd_judge_input(run_dir, sources=(), seed=None, redact=(), allow_roots=(), a
                 if match:
                     quote = match.group(1)
                     break
-        text, how = _source_snapshot(run_dir, run_id, url, quote, roots, allow_hosts)
+        text, how = _source_snapshot(run_dir, quotes.web_cache(run), url, quote, roots, allow_hosts)
         if text is None:
             raise UsageError(f"{gid} 的来源快照取不到：{how}")
         name = f"sources/src-{i:02d}.txt"
@@ -660,11 +669,17 @@ def parse_verdict_block(text, expected_options=None, frozen_ledger=None):
     if not isinstance(must_fix, list):
         errors.append("must_fix 应是列表")
     else:
+        fix_ids = set()
         for i, mf in enumerate(must_fix, 1):
             if not isinstance(mf, dict) or not isinstance(mf.get("text"), str) or mf.get("kind") not in ("事实", "设计"):
                 errors.append(f"must_fix 第 {i} 项应是对象，含 text 和 kind（事实/设计）")
             elif "id" in mf and not isinstance(mf["id"], str):
                 errors.append(f"must_fix 第 {i} 项的 id 应是字符串")
+            else:
+                mf["id"] = mf.get("id") or f"M{i}"
+                if mf["id"] in fix_ids:
+                    errors.append(f"must_fix 编号 {mf['id']} 重复")
+                fix_ids.add(mf["id"])
             if isinstance(mf, dict) and (mf.get("kind") == "事实" or "evidence" in mf):
                 if not _str_list(mf.get("evidence", [])) or any(not re.fullmatch(r"E\d+[a-z]?", e) for e in mf.get("evidence", [])):
                     errors.append(f"must_fix 第 {i} 项的 evidence 应是 E# 字符串列表")
@@ -737,8 +752,12 @@ def compute_labels(claims):
     return done, notes
 
 
+def constraints_ok(opt):
+    return opt.get("hard_constraints_ok") and not opt.get("failed_constraints")
+
+
 def option_status(opt, labels):
-    if not opt.get("hard_constraints_ok"):
+    if not constraints_ok(opt):
         return "无法形成可靠结论", "有硬约束不满足"
     nec = opt.get("necessary", [])
     if not nec:
@@ -824,7 +843,7 @@ def compute_verdict(run_dir, run):
     for o in data["options"]:
         st, reason = option_status(o, labels)
         by_id[o["id"]] = st
-        opts.append({"id": o["id"], "status": st, "reason": reason, "hard_constraints_ok": o.get("hard_constraints_ok"),
+        opts.append({"id": o["id"], "status": st, "reason": reason, "hard_constraints_ok": constraints_ok(o),
                      "necessary": o.get("necessary", [])})
     chosen = data["chosen"]
     computed = by_id[chosen]
@@ -850,8 +869,8 @@ def compute_verdict(run_dir, run):
     can_return = run["returns_used"] < run["settings"]["max_judge_returns"] and not run.get("mapping_revealed")
     must_fix = []
     if run["deliverable"]:
-        for i, mf in enumerate(data.get("must_fix", []), 1):
-            must_fix.append({"id": mf.get("id") or f"M{i}", "kind": mf["kind"], "text": mf["text"],
+        for mf in data.get("must_fix", []):
+            must_fix.append({"id": mf["id"], "kind": mf["kind"], "text": mf["text"],
                              "evidence": mf.get("evidence", [])})
     return {"judge_attempt": a["n"], "judge_gen": a["gen"], "judge_sha256": common.sha256_file(os.path.join(run_dir, "judge.md")),
             "judge_fp": a.get("judge_fp"), "judge_vendor": judge_vendor, "host_adjudicated": bool(a.get("host")),

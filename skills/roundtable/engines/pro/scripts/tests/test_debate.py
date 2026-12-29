@@ -578,6 +578,8 @@ class Tables(Base):
         self.assertEqual(st(["K1", "K3"]), "无法形成可靠结论")
         self.assertEqual(st(["K1"], ok=False), "无法形成可靠结论")
         self.assertEqual(st([]), "只能条件式推荐")
+        opt = {"necessary": ["K1"], "hard_constraints_ok": True, "failed_constraints": ["超出预算"]}
+        self.assertEqual(judge.option_status(opt, labels)[0], "无法形成可靠结论")
 
     def parsed(self, patch, expected=("甲", "乙", "丙")):
         text = self.judge_text("r", "甲", ["甲", "乙", "丙"], patch=patch)
@@ -586,6 +588,12 @@ class Tables(Base):
     def test_parse_ok(self):
         data, errors = self.parsed(None)
         self.assertEqual(errors, [])
+
+    def test_fix_numbers_must_be_unique_after_numbering(self):
+        for first in ({}, {"id": "M1"}):
+            items = [{**first, "kind": "设计", "text": "补表头"}, {"id": "M1", "kind": "设计", "text": "补日期"}]
+            _, errors = self.parsed(lambda d: d.update(must_fix=items))
+            self.assertTrue(any("M1 重复" in e for e in errors))
 
     def test_parse_cycle_rejected(self):
         def patch(d):
@@ -1317,6 +1325,11 @@ class JudgeAndCheck(Base):
         tasks.cmd_stage(run, "交付", "完成")
         check.cmd_audit(run, write=True)
         self.assertClean(run)
+
+    def test_review_without_a_verdict_cannot_pass_check(self):
+        run = self.full_run(deliverable=True)
+        self.write(os.path.join(run, "review.md"), self.review_text(run, "目前不满足可交付条件。"))
+        self.assertTrue(any("复查结论" in m for m in self.checked(run)[2]))
 
     def test_deliverable_changed_after_review_fails(self):
         run = self.full_run(deliverable=True)

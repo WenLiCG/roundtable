@@ -296,7 +296,9 @@ def check_v10(run_dir, run, f):
             concl = tasks.review_conclusion(common.read(absp("review.md"), ""))
             changed = ra.get("inputs", {}).get("review_fp") != tasks.deliverable_fingerprint(run_dir)
             fixed = latest.get("复查修改", {}).get("status") == "完成"
-            if concl == "不可交付":
+            if not concl:
+                f.fail("复查结论不明确：须明确写可交付、修改后可交付或不可交付")
+            elif concl == "不可交付":
                 f.fail("复查结论是“不可交付”：改完后用 task REVIEW --redo 重新复查")
             elif concl == "修改后可交付" and not fixed:
                 f.fail("复查结论是“修改后可交付”：改完后记录阶段“复查修改 完成”（引入新事实时重新复查）")

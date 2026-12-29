@@ -36,6 +36,7 @@ from zoneinfo import ZoneInfo
 SCRIPT = Path(__file__).resolve()
 SKILL_DIR, WORKSPACE = SCRIPT.parents[1], SCRIPT.parents[3]
 sys.path[:0] = [str(SCRIPT.parent), str(SKILL_DIR / "engines/lite/scripts"), str(SKILL_DIR / "engines/plus/scripts")]
+import length_policy as length  # noqa: E402
 import materials  # noqa: E402
 import pro  # noqa: E402
 import rt  # noqa: E402
@@ -161,9 +162,7 @@ def plus_next(run: Path) -> str:
 
 # ---------- Lite：rtl.py 自己会跑完 ----------
 
-def lite_summary(run: Path) -> str:
-    report = rtl.build_report(run, load(run))
-    (run / "summary.md").write_text(f"{report['summary']}\n\n{report['footer']}\n", encoding="utf-8")
+def lite_next(run: Path) -> str:
     return f"请把 {run / 'summary.md'} 原样发给用户，并附上 {run / 'final.md'}"
 
 
@@ -257,6 +256,10 @@ def cmd_new(a) -> None:
             plus("new", run, "--delivery", "text", "--rounds", rounds, "--seats", ",".join(chosen),
                  *(x for s, m in chosen.items() for x in ("--model", f"{s}={m}")))
             (run / "question.md").write_text(f"# 问题\n\n{question}\n\n提问日期：{now:%Y-%m-%d}\n", encoding="utf-8")
+            if limits := length.extract_constraint(question, require_per_seat=True):
+                data = load(run)
+                data.update(constraints=limits, constraints_status="question")
+                rt.save_run(run, data)
         listed = "；".join(f"{path.stem} {name}" for path, name in materials.save(run, items))
         if listed:  # 这里只列名字，报告里会照抄；原文由引擎接在每份任务的问题后面
             with (run / "question.md").open("a", encoding="utf-8") as f:
@@ -276,7 +279,7 @@ def cmd_run(a) -> None:
     lite, started = mode_of(run) == "lite", time.monotonic()
     with runner.running(run):
         (rtl.run_all if lite else play_plus)(run)
-        say(f"完成，用时约 {max(1, round((time.monotonic() - started) / 60))} 分钟。\n{(lite_summary if lite else plus_next)(run)}")
+        say(f"完成，用时约 {max(1, round((time.monotonic() - started) / 60))} 分钟。\n{(lite_next if lite else plus_next)(run)}")
 
 
 def cmd_batch(a) -> None:

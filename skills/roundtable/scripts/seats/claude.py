@@ -18,8 +18,9 @@ MODELS = (("claude-sonnet-5-6", "Claude Sonnet 5.6"), ("claude-opus-5-6", "Claud
 
 def call(model, prompt, run):
     # --tools 决定模型看得到哪些工具，--allowedTools 让这两个不再询问；其余一律拒绝。
+    tools = [WEB, "--allowedTools", WEB] if run.web else [""]
     proc = run(["claude", "-p", "--model", model, "--effort", "high", "--output-format", "stream-json", "--verbose",
-                "--restricted", "--safe-mode", "--tools", WEB, "--allowedTools", WEB, "--strict-mcp-config",
+                "--restricted", "--safe-mode", "--tools", *tools, "--strict-mcp-config",
                 "--setting-sources", "", "--permission-mode", "dontAsk", "--permission-prompts", "none",
                 "--disable-slash-commands", "--no-session-persistence", "--no-chrome"], stdin=prompt)
     actual, result = None, {}

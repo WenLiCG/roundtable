@@ -36,7 +36,7 @@ sys.path.insert(0, str(SCRIPT.parent))
 sys.path.insert(1, str(SCRIPT.parents[3] / "scripts"))  # skills/roundtable/scripts：共用模块
 import length_policy as length
 import materials
-from markdown_fences import demote, split_sections
+from markdown_fences import demote, promote, split_sections
 import runner
 import seats as seat_routes
 import topic_selection
@@ -251,8 +251,9 @@ def render(name: str, values: dict) -> str:
 def parse_answer(text: str) -> dict[str, str]:
     """按「结论 / 完整回答 / 本轮修改」切分；其他二级标题算作所在小节的内容，代码块里的 # 不算标题。"""
     out = split_sections(text, titles=SECTIONS)
-    if not out["结论"] and not out["完整回答"]:
-        out["完整回答"] = text.lstrip("\r\n").rstrip()  # 无格式稿也要保留首行代码缩进
+    if not out["完整回答"]:
+        # 标题省略时保留结论之前的正文；仍然排除「本轮修改」。
+        out = split_sections("## 完整回答\n" + promote(text, SECTIONS), titles=SECTIONS)
     return out
 
 
@@ -309,13 +310,16 @@ def run_jobs(run: Path, data: dict, jobs: dict[str, Path], record) -> None:
 def run_round(run: Path, data: dict, n: int) -> bool:
     """跑一轮。返回这次有没有问过谁：续跑时，已经做完的轮次不再问。"""
     seats = active_seats(data, n)
-    question = read(run / "question.md").strip()
     state = data["state"].setdefault(str(n), {})
+    pending = [s for s in seats if not (state.get(s, {}).get("ok") and answer_file(run, n, s).is_file())]
+    if not pending:
+        return False
+    question = read(run / "question.md").strip() + materials.appendix(run)
+    values = {"QUESTION": question, "LANG": data["language"], "ROUND": str(n), "ROUNDS": str(data["rounds"])}
+    constraints = data.get("constraints", [])
+    previous = {s: forward_text(read(answer_file(run, n - 1, s))) for s in seats} if n > 1 else {}
     jobs = {}
-    for seat in seats:
-        if state.get(seat, {}).get("ok") and answer_file(run, n, seat).is_file():
-            continue  # 续跑时，已完成的不重跑
-        values = {"QUESTION": question + materials.appendix(run), "LANG": data["language"], "ROUND": str(n), "ROUNDS": str(data["rounds"])}
+    for seat in pending:
         refs: list[str] = []
         if n == 1:
             prompt = render("round1.md", values)
@@ -324,17 +328,16 @@ def run_round(run: Path, data: dict, n: int) -> bool:
             random.shuffle(refs)
             prompt = render("revise.md", {
                 **values,
-                "OWN": forward_text(read(answer_file(run, n - 1, seat))),
+                "OWN": previous[seat],
                 "NOTE": data["reference_note"],
-                "REFS": refs_block([forward_text(read(answer_file(run, n - 1, r))) for r in refs]),
+                "REFS": refs_block([previous[r] for r in refs]),
                 "LAST_NOTE": "这是最后一轮，你这次的答案就是你的最终答案。" if n == data["rounds"] else "",
             })
-        constraints = data.get("constraints", length.extract_constraint(question))
         prompt += "\n" + length.DESCRIPTION + "\n"
         if constraints:
             prompt += "明确约束：" + json.dumps(constraints, ensure_ascii=False) + "\n"
             if n > 1:
-                prompt += "上一版完整回答计数：" + length.feedback(parse_answer(read(answer_file(run, n-1, seat)))["完整回答"], constraints) + "\n"
+                prompt += "上一版完整回答计数：" + length.feedback(data["state"][str(n - 1)][seat]["length"]) + "\n"
         task = run / "tasks" / f"r{n}-{seat}.md"
         task.parent.mkdir(exist_ok=True)
         task.write_text(prompt, encoding="utf-8")
@@ -349,13 +352,12 @@ def run_round(run: Path, data: dict, n: int) -> bool:
             path = answer_file(run, n, seat)
             path.parent.mkdir(exist_ok=True)
             path.write_text(result["text"].rstrip() + "\n", encoding="utf-8")
-            state[seat]["answer_count"] = {"version":length.VERSION,"metric":"mixed","count":length.count_text(parse_answer(result["text"])["完整回答"])}
-            state[seat]["length"] = length.measure(parse_answer(result["text"])["完整回答"], data.get("constraints", []))
+            state[seat].update(length.answer_stats(parse_answer(result["text"])["完整回答"], constraints))
         status = "完成" if result["ok"] else f"未完成：{result['error']}"
         log(run, f"第{n}轮 {seat}：{status}（{result['seconds']} 秒，第 {result['attempts']} 次）")
 
     run_jobs(run, data, jobs, record)
-    return bool(jobs)
+    return True
 
 
 # ---------- 表态与共识 ----------
@@ -430,6 +432,7 @@ def run_stance(run: Path, data: dict) -> None:
         return
     question = read(run / "question.md").strip()
     jobs = {}
+    answers = {s: forward_text(read(answer_file(run, n, s))) for s, n in finals.items()}
     for seat, n in finals.items():
         if data["stance"].get(seat, {}).get("done"):
             continue
@@ -437,8 +440,8 @@ def run_stance(run: Path, data: dict) -> None:
         random.shuffle(refs)
         prompt = render("stance.md", {
             "QUESTION": question, "LANG": data["language"],
-            "OWN": forward_text(read(answer_file(run, n, seat))),
-            "REFS": refs_block([forward_text(read(answer_file(run, finals[r], r))) for r in refs]),
+            "OWN": answers[seat],
+            "REFS": refs_block([answers[r] for r in refs]),
             "COUNT": cn(len(refs)),
             "LINES": json.dumps([{"reference": i, "status": "同意", "reason": "具体判断依据", "differences": [], "style": []} for i in range(1, len(refs)+1)], ensure_ascii=False),
         })
@@ -635,7 +638,7 @@ def build_report(run: Path, data: dict) -> dict:
                f"{demote(forward_text(read(answer_file(run, n, seat))))}\n\n</details>" for seat, n in finals.items()]
     notes = incidents(data)
     for seat, n in finals.items():
-        note = length.feedback(parse_answer(read(answer_file(run, n, seat)))["完整回答"], data.get("constraints", []))
+        note = length.feedback(data["state"][str(n)][seat]["length"])
         if note:
             notes.append(f"{seat} 终稿字数：{note}（不另加调用，未满足照实保留）")
     footer = ("运行情况：" + ("；".join(notes) if notes else "各方都完成，没有重试、缺席或模型回退")
@@ -754,6 +757,8 @@ def run_all(run: Path) -> dict:
         data.update(status="done", generation_status="done", finished_at=now_utc())
         if key:
             data["delivery"]["parts"] = [{"index": i, "text": text, "status": "pending"} for i, text in enumerate(delivery_parts(report))]
+        else:
+            (run / "summary.md").write_text(f"{report['summary']}\n\n{report['footer']}\n", encoding="utf-8")
         save_run(run, data)
     except Exception as exc:
         data.update(status="failed", generation_status="failed", error=str(exc)[:300], finished_at=now_utc())

@@ -61,6 +61,7 @@ def pro_reply():
         page = re.search(r"<<<网页：(\S+)>>>\n(.*?)\n<<<网页完>>>", prompt, re.S)
         url, quote = (page[1], page[2]) if page and "取不到" not in page[2] else next((p, t) for p, t in files if "/materials/" in p)
         ev = {"id": me + "-E1", "claims": [me + "-P1"], "title": "说明", "url": url, "origin": "官方", "type": "官方文档", "quote": quote.splitlines()[0]}
+        if fault == "url": ev["url"] = "https://external.example.com/limits"
         rows = [ev, {"id": me + "-E2", "claims": [me + "-P1"], "title": "常识", "type": "无来源推理"}]
         out = "\n".join(json.dumps(x, ensure_ascii=False, indent=1 if fault == "pretty" else None) for x in rows)
         if fault == "array": out = "```json\n" + json.dumps(rows, ensure_ascii=False) + "\n```"
