@@ -42,9 +42,12 @@ class LiteTest(unittest.TestCase):
             {"reference":1,"status":"同意","reason":"结论一样","differences":[],"style":[]},
             {"reference":2,"status":"部分同意","reason":"预算不同","differences":[{"category":"关键条件/依据","detail":"预算不同"}],"style":[]}], ensure_ascii=False)
         self.rtl.INBOUND = self.tmp / "inbound"
-        self.rtl.call_model = self.fake_model
-        self.rtl.inject_message = lambda key, text, attempts=5: self.injected.append((key, text)) or True
+        asked = patch.object(self.rtl.seat_routes, "ask", self.fake_model)
+        asked.start()
+        self.addCleanup(asked.stop)
+        self.rtl.inject_message = lambda key, text: self.injected.append((key, text))
         self.rtl.send_part = lambda key, text: ("confirmed", {"messageId":str(self.injected.append((key,text)) or len(self.injected))})
+        self.real_launch = self.rtl.launch
         self.rtl.launch = self.launched.append
         quiet_log = self.rtl.log
 
@@ -58,13 +61,14 @@ class LiteTest(unittest.TestCase):
         shutil.rmtree(self.tmp)
 
     def fake_model(self, model, prompt, timeout):
-        name = Path(prompt).stem
+        stage = next(f.stem.rpartition("-")[0] for f in self.rtl.RUNS.glob("*/tasks/*.md") if f.read_text() == prompt)
+        name = f"{stage}-{next(s for s, m in SETTINGS['seats'].items() if m == model)}"
         self.calls.append(name)
         if self.failures.get(name, 0) > 0:
             self.failures[name] -= 1
             return {"ok": False, "text": "", "model": None, "seconds": 1, "error": "quota"}
         if name.startswith("stance-"):
-            return {"ok": True, "text": json.dumps(json.loads(self.stance_reply)[:Path(prompt).read_text().count("【参考")], ensure_ascii=False), "model": model, "seconds": 1, "error": None}
+            return {"ok": True, "text": json.dumps(json.loads(self.stance_reply)[:prompt.count("【参考")], ensure_ascii=False), "model": model, "seconds": 1, "error": None}
         n, seat = name[1:].split("-")
         text = f"## 结论\n{seat}{n} 推荐方案X。\n\n## 完整回答\n{seat}{n} 的完整回答。\n\n## 小节标题\n{seat}{n} 小节内容"
         if n != "1":
@@ -157,6 +161,46 @@ class LiteTest(unittest.TestCase):
         self.rtl.run_all(run)
         self.assertEqual(len([c for c in self.calls if c.startswith("r1")]), 3)
         self.assertEqual(len([c for c in self.calls if c.startswith("r2")]), 3)
+        self.assertEqual([re.search(r"第 (\d)/2 轮完成", t)[1] for _, t in self.injected if "轮完成" in t], ["2"])  # 做完的轮次不再报
+
+    def test_forward_fenced_example(self):
+        body = "````text\n```\n## 本轮修改\n不要丢失本行\n```\n````"
+        text = f"## 结论\n示例\n## 完整回答\n{body}\n## 本轮修改\n编辑"
+        forwarded = self.rtl.forward_text(text)
+        self.assertEqual(forwarded, f"## 结论\n\n示例\n\n## 完整回答\n\n{body}")
+        self.assertEqual(self.rtl.parse_answer(text)["本轮修改"], "编辑")
+        self.assertEqual(self.rtl.demote(forwarded), f"### 结论\n\n示例\n\n### 完整回答\n\n{body}")
+
+    def test_indented_fence_boundaries(self):
+        for inner in ("~~~", "````", "~~~~ text", "    ~~~~", "\t~~~~", "~~~~\u00a0"):
+            with self.subTest(inner=inner):
+                code = f"   ~~~~md `text`\n{inner}\n## 本轮修改\n代码\n  ~~~~~ \t"
+                text = f"## 完整回答\n\n{code}\n# 正文\n## 本轮修改：\n编辑".replace("\n", "\r\n")
+                forwarded = self.rtl.forward_text(text)
+                self.assertEqual(forwarded, f"## 完整回答\n\n{code}\n# 正文")
+                self.assertEqual(self.rtl.demote(forwarded), f"### 完整回答\n\n{code}\n## 正文")
+                self.assertEqual(self.rtl.parse_answer(text)["本轮修改"], "编辑")
+
+    def test_unclosed_fence_cannot_supply_missing_answer(self):
+        body = "示例\n````\n```\n## 完整回答\n代码\n## 本轮修改\n仍是代码"
+        text = f"## 结论\n{body}"
+        self.assertEqual(self.rtl.parse_answer(text), {"结论": body, "完整回答": "", "本轮修改": ""})
+        self.assertEqual(self.rtl.demote(text), f"### 结论\n{body}")
+
+    def test_body_before_conclusion_survives_forwarding(self):
+        for heading in ("## 完整回答", "### 完整回答", ""):
+            with self.subTest(heading=heading):
+                raw = f"{heading}\n正文约定：保留30天。\n## 结论\n选甲。\n## 本轮修改\n改过了。"
+                forwarded = self.rtl.forward_text(raw)
+                self.assertIn("正文约定：保留30天。", forwarded)
+                self.assertIn("选甲。", forwarded)
+                self.assertNotIn("改过了", forwarded)
+
+    def test_unstructured_answer_keeps_fence_indentation(self):
+        text = "    ```md\n# 正文标题"
+        forwarded = self.rtl.forward_text(text)
+        self.assertEqual(forwarded, f"## 完整回答\n\n{text}")
+        self.assertEqual(self.rtl.demote(forwarded), "### 完整回答\n\n    ```md\n## 正文标题")
 
     def test_parse_answer_and_stance(self):
         rtl = self.rtl
@@ -270,29 +314,61 @@ class LiteTest(unittest.TestCase):
         rtl.MAX_INJECT_BYTES = 400
         report = {"summary": "摘要", "title": "三份最终答案", "footer": "运行情况：无",
                   "answers": ["<details>\n" + "长" * 300 + "\n</details>", "<details>\n短\n</details>"]}
-        self.assertTrue(rtl.deliver(KEY, report))
-        texts = [t for _, t in self.injected]
+        texts = rtl.delivery_parts(report)
         self.assertEqual(len(texts), 5)
         self.assertIn("运行情况", texts[0])
         self.assertEqual("".join(texts[1:-1]), report["answers"][0])
         self.assertTrue(texts[-1].endswith("</details>"))
 
-    def test_status_and_cancel(self):
+    def test_resume_completes_interrupted_calls_only(self):
         rtl = self.rtl
-        run = self.new()
-        rtl.is_alive = lambda run, data: True
-        err = io.StringIO()
-        with self.assertRaises(SystemExit), redirect_stderr(err):
-            rtl.main(["start", "--session-key", KEY])
-        self.assertIn("已有一场讨论在进行", err.getvalue())
-        self.assertEqual(self.launched, [])
-        out = io.StringIO()
-        with redirect_stdout(out):
-            rtl.main(["status", "--session-key", KEY])
-            rtl.main(["cancel", "--session-key", KEY])
-        self.assertIn("正在进行：第 1/3 轮", out.getvalue())
-        self.assertIn("已停止", out.getvalue())
-        self.assertEqual(rtl.load_run(run)["status"], "cancelled")
+        for phase in ("round", "stance"):
+            with self.subTest(phase=phase):
+                run = self.new(rounds=1)
+                data = rtl.load_run(run)
+                rtl.run_round(run, data, 1)
+                if phase == "round":  # A 的调用在写回结果前中断
+                    data["state"]["1"]["A"] = {"ok": False, "refs": []}
+                else:
+                    data["stance"]["A"] = {"done": False, "refs": ["B", "C"]}
+                data["status"] = "running"
+                rtl.save_run(run, data)
+                self.calls.clear()
+                rtl.run_all(run)
+                self.assertEqual([c for c in self.calls if c.startswith("r1")], ["r1-A"] if phase == "round" else [])
+                self.assertIn("stance-A", self.calls)
+                self.assertEqual(rtl.load_run(run)["status"], "done")
+
+    def test_failed_run_can_be_resumed(self):
+        rtl = self.rtl
+        self.failures = {f"r1-{s}": 2 for s in "ABC"}
+        run = self.new(rounds=1)
+        with self.assertRaises(RuntimeError):
+            rtl.run_all(run)
+        self.assertEqual(rtl.load_run(run)["status"], "failed")
+        data = rtl.run_all(run)
+        self.assertEqual((data["status"], data["error"]), ("done", None))
+
+    def test_status_and_cancel(self):
+        """不管是怎么启动的，有进程占着这一场就算在跑，停的也是它。"""
+        rtl, run = self.rtl, self.new()
+
+        def cmd(name):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(out):
+                try:
+                    rtl.main([name, "--session-key", KEY])
+                except SystemExit:
+                    pass
+            return out.getvalue()
+
+        with patch.object(rtl.seat_routes, "exit_on_signal"), patch.object(rtl.os, "kill") as kill, rtl.runner.running(run):
+            self.assertIn("已有一场讨论在进行", cmd("start"))
+            self.assertIn("正在进行：第 1/3 轮", cmd("status"))
+            self.assertIn("已停止", cmd("cancel"))
+        kill.assert_called_once_with(rtl.os.getpid(), rtl.signal.SIGTERM)
+        self.assertEqual((self.launched, rtl.load_run(run)["status"]), ([], "cancelled"))
+        self.assertIn("已停止", cmd("status"))
 
     def test_duplicate_json_keys_fail_closed(self):
         for fields in ('"status":"不同意","status":"同意","reference":1',
@@ -313,6 +389,16 @@ class LiteTest(unittest.TestCase):
         self.assertEqual(parse([{**row,"differences":[{"category":"非关键细节","detail":"例子"}]*4}]), "unknown")
         self.assertEqual(parse([{**row,"reference":99}]), "unknown")
         self.assertEqual(parse([{**row,"reason":""}]), "unknown")
+
+    def test_reasons_are_readable_and_name_the_seat(self):
+        view = {"stance": "partial", "reason": "参考 1 没写预算，参考2 与它相反，参考 9 原样保留，双方都参考 2 篇、参考 12 份资料", "style": ["参考 1 篇幅更长。", "语气更肯定"],
+                "differences": [{"category": "关键条件/依据", "detail": "我的终稿写了预算，参考 1 没有"}]}
+        data = {"seats": {s: "p/m" for s in "ABC"}, "rounds": 1, "state": {"1": {s: {"ok": True, "model": "p/m"} for s in "ABC"}},
+                "stance": {"A": {"ok": True, "model": "p/m", "refs": ["C", "B"], "views": {"C": view}}}}
+        self.assertEqual(self.rtl.stance_reasons(data, {"A": 1, "B": 1, "C": 1})[:3], [
+            "- **A 看 C**：部分同意。答案 C 没写预算，答案 B 与它相反，参考 9 原样保留，双方都参考 2 篇、参考 12 份资料",
+            "  - 关键条件/依据：我的终稿写了预算，答案 C 没有",
+            "  - 表达：答案 C 篇幅更长；语气更肯定"])
 
     def test_identity_and_missing_directed_view_cannot_confirm(self):
         self.stance_reply = json.dumps([{ "reference":i, "status":"同意","reason":"条件相同","differences":[],"style":[]} for i in (1,2)])
@@ -379,6 +465,7 @@ class LiteTest(unittest.TestCase):
     def test_gateway_rejections_require_proven_preflight_failure(self):
         spec = importlib.util.spec_from_file_location("gateway_probe", SKILL / "scripts/rtl.py")
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        module.openclaw_bin = lambda: "openclaw"  # The subprocess itself is mocked below.
         for error, expected in (
             ({"type":"gateway_request_error","code":"INVALID_REQUEST","message":"append threw after write"}, "unknown"),
             ({"type":"gateway_request_error","code":"INVALID_REQUEST","message":"session not found"}, "failed"),
@@ -388,19 +475,11 @@ class LiteTest(unittest.TestCase):
             with patch.object(module.subprocess,"run",return_value=proc):
                 self.assertEqual(module.send_part(KEY,"text")[0],expected)
 
-    def test_legacy_delivery_and_terminal_ask_truthful(self):
-        run, data = self.prepared_delivery()
-        data.pop("delivery")
-        self.rtl.save_run(run,data)
-        before = len(self.injected)
-        self.assertFalse(self.rtl.deliver_saved(run,data))
-        self.assertEqual(len(self.injected),before)
-        self.assertIn("历史未记录",self.rtl.describe(run,data))
-        data["session_key"] = None
-        data["delivery"] = {"status":"not_required","parts":[]}
-        self.rtl.save_run(run,data)
-        self.assertTrue(self.rtl.deliver_saved(run,data))
-        self.assertIn("不要求发回",self.rtl.describe(run,data))
+    def test_terminal_ask_is_not_delivered(self):
+        run = self.rtl.new_run("选择什么？", self.rtl.load_settings(), 1)
+        data = self.rtl.run_all(run)
+        self.assertEqual((self.injected, self.rtl.deliver_saved(run, data)), ([], True))
+        self.assertIn("不要求发回", self.rtl.describe(run, data))
 
     def test_lite_count_feedback_and_final_unmet_no_extra_calls(self):
         run = self.rtl.new_run("选择什么？\n不超过3字",self.rtl.load_settings(),2,KEY)

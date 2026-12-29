@@ -4,7 +4,6 @@ FAIL = 阻断：不能宣称裁决有效或已交付，只能交“未完成”�
 WARN = 降级或需要说明：final.md 的“流程完整度”要写明；
 NOTE = 提示：人工确认即可。
 """
-import glob
 import json
 import os
 import re
@@ -13,12 +12,9 @@ from . import common, judge, tasks
 
 PROBLEM_HEADINGS = ["原始问题", "问题类型", "交付要求", "硬约束", "已知事实与日期", "用户偏好", "参考资料",
                     "什么算证据", "预先登记", "运行设置"]
-LEGACY_PROBLEM_HEADINGS = PROBLEM_HEADINGS[:-1] + ["预算"]
 FINAL_HEADINGS = ["直接回答", "状态", "流程完整度", "结论与理由", "关键依据", "重要分歧与少数意见", "改判条件",
                   "设计选择清单", "审计附录"]
 FINAL_CONTENT = ["直接回答", "状态", "流程完整度", "结论与理由", "关键依据", "改判条件"]
-LEGACY_FINAL_HEADINGS = ["状态", "结论与理由", "关键依据", "一致类型与独立性等级", "重要分歧与少数意见", "改判条件",
-                         "设计选择清单", "运行信息"]
 LOG_HEADINGS = ["配置", "匿名映射", "事件记录"]
 ID_IN_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])[EK]\d+[a-z]?(?![0-9A-Za-z])")
 HARD_STAGES = ("P0", "R0 验收", "裁决", "交付")
@@ -64,19 +60,16 @@ def _cjk_len(text):
     return len(re.findall(r"[一-鿿]", text or "")) + len(re.findall(r"[A-Za-z0-9]+", text or ""))
 
 
-def _check_final(f, final, status_max, qtype, legacy=False):
+def _check_final(f, final, status_max, qtype):
     heads = common.sections(final)
-    need = LEGACY_FINAL_HEADINGS if legacy else FINAL_HEADINGS
-    missing = [h for h in need if h not in heads]
+    missing = [h for h in FINAL_HEADINGS if h not in heads]
     if missing:
-        (f.warn if legacy else f.fail)(f"final.md 缺少标题：{'、'.join(missing)}")
+        f.fail(f"final.md 缺少标题：{'、'.join(missing)}")
     status = common.find_status(heads.get("状态", ""))
     if not status:
         f.fail("final.md 的“状态”一节没写三档状态之一")
     elif status_max and common.status_rank(status) > common.status_rank(status_max):
         f.fail(f"final.md 写的“{status}”高于允许的上限“{status_max}”")
-    if legacy:
-        return status
     empty = [h for h in FINAL_CONTENT if h in heads and not common.nonempty_section(final, h)]
     if empty:
         f.fail(f"final.md 这些节是空的：{'、'.join(empty)}")
@@ -105,6 +98,8 @@ def _nonempty_lines(path):
 
 
 def check_v10(run_dir, run, f):
+    if warning := tasks.fixed_round_warning(run):
+        f.warn(warning, degrade=True)
     s, deliverable = run["settings"], run["deliverable"]
     absp = lambda rel: os.path.join(run_dir, rel)
     T = run["tasks"]
@@ -167,7 +162,7 @@ def check_v10(run_dir, run, f):
             present.append(seat)
         model = s["seats"][seat]
         if tasks.retrieval_required(run) and not s["native_search"].get(model) and not acc(f"HELPER-{seat}"):
-            f.warn(f"席位 {seat} 不能搜索，也没有检索员资料包：它的检索渠道只有已知网址", degrade=True)
+            f.warn(f"席位 {seat} 不能自行检索，也没有检索员资料包：它的检索渠道只有已知网址", degrade=True)
     if len(present) < 2:
         f.warn("R0 有效席位不足两席：报告应称“单路分析 + 核验”，不称辩论", degrade=True)
     rounds = sorted(int(k) for k, r in run["rounds"].items() if not r.get("cancelled"))
@@ -284,10 +279,10 @@ def check_v10(run_dir, run, f):
     # 产出型
     if deliverable:
         ddir = absp("deliverable")
-        files = [x for x in (os.listdir(ddir) if os.path.isdir(ddir) else []) if os.path.isfile(os.path.join(ddir, x))]
+        files = tasks.deliverable_files(run_dir)
         if not files:
             f.fail("产出型缺少 deliverable/ 交付物")
-        for x in files:
+        for x in [os.path.basename(p) for p in files if os.path.dirname(p) == ddir]:
             if os.path.getsize(os.path.join(ddir, x)) == 0:
                 f.fail(f"交付物 deliverable/{x} 是空文件")
             if x in ("review.md", "merge-notes.md"):
@@ -301,7 +296,9 @@ def check_v10(run_dir, run, f):
             concl = tasks.review_conclusion(common.read(absp("review.md"), ""))
             changed = ra.get("inputs", {}).get("review_fp") != tasks.deliverable_fingerprint(run_dir)
             fixed = latest.get("复查修改", {}).get("status") == "完成"
-            if concl == "不可交付":
+            if not concl:
+                f.fail("复查结论不明确：须明确写可交付、修改后可交付或不可交付")
+            elif concl == "不可交付":
                 f.fail("复查结论是“不可交付”：改完后用 task REVIEW --redo 重新复查")
             elif concl == "修改后可交付" and not fixed:
                 f.fail("复查结论是“修改后可交付”：改完后记录阶段“复查修改 完成”（引入新事实时重新复查）")
@@ -337,86 +334,11 @@ def check_v10(run_dir, run, f):
         f.fail("有降级项，但“流程完整度”写了“完整”：" + "；".join(f.degrade[:3]))
 
 
-def check_legacy(run_dir, f):
-    f.note("旧格式场次（没有 run.json）：作为历史样本检查；派发前预检等时序项只能标“历史未验证”")
-    run_id = os.path.basename(run_dir)
-    for name in os.listdir(run_dir):
-        if judge.MAPPING_FILE_RE.search(name):
-            f.fail(f"场次目录里有 {name}：映射或状态副本放在成员能读到的场次目录")
-    prob = common.read(os.path.join(run_dir, "problem.md"), "") or ""
-    missing = [h for h in LEGACY_PROBLEM_HEADINGS if h not in common.sections(prob)]
-    if missing:
-        f.fail(f"问题包缺少标题：{'、'.join(missing)}")
-    qtype = common.strip_md(common.section(prob, "问题类型") or "")
-    deliverable = bool(re.search(r"产出型\s*[:：]\s*是", qtype))
-    rounds = sorted((d for d in os.listdir(run_dir) if re.fullmatch(r"r\d+", d) and os.path.isdir(os.path.join(run_dir, d))),
-                    key=lambda d: int(d[1:]))
-    last_seats = []
-    for rd in rounds:
-        seats = sorted(x[:-3] for x in os.listdir(os.path.join(run_dir, rd)) if re.fullmatch(r"[A-Z]\.md", x))
-        if not seats:
-            f.warn(f"{rd}/ 里没有席位稿（空轮次目录）")
-            continue
-        last_seats = seats
-        n = int(rd[1:])
-        need = tasks.R0_SECTIONS if n == 0 else tasks.RN_SECTIONS
-        for seat in seats:
-            text = common.read(os.path.join(run_dir, rd, f"{seat}.md"), "") or ""
-            last = common.last_nonempty(text)
-            expect = common.end_marker(run_id, seat, f"R{n}")
-            if not common.is_end_line(last):
-                f.fail(f"{rd}/{seat}.md 没有结束标记")
-            elif common.marker_norm(last) != expect:
-                f.note(f"{rd}/{seat}.md 的结束标记与 v10 格式不同：{last[:60]}")
-            empty = [h for h in need if not common.nonempty_section(text, h)]
-            if empty:
-                f.warn(f"{rd}/{seat}.md 缺少或空着：{'、'.join(empty)}")
-    expected = len(last_seats) if deliverable else None
-    d = common.settings()["discussion"]
-    pseudo = {"settings": {"seats": {k: v for k, v in d["seats"].items() if v} or {k: None for k in "ABC"},
-                           "judge": d.get("judge"), "review": None, "helper": None, "host": None}}
-    for lvl, msg in judge.scan_judge_input(run_dir, pseudo, deliverable, expected):
-        f.add(lvl, msg)
-    if not os.path.exists(os.path.join(run_dir, "verify", "judge-input-check.txt")):
-        f.note("历史未验证：没有派发前的裁判材料预检记录")
-    jtext = common.read(os.path.join(run_dir, "judge.md"), "") or ""
-    if not jtext.strip():
-        f.fail("缺少 judge.md")
-    elif not common.is_end_line(common.last_nonempty(jtext)):
-        f.fail("judge.md 没有结束标记")
-    jstatus = common.find_status(common.section(jtext, "状态") or jtext[:600])
-    if deliverable:
-        if os.path.exists(os.path.join(run_dir, "deliverable", "review.md")):
-            f.fail("复查意见放在 deliverable/ 里")
-        rtext = common.read(os.path.join(run_dir, "review.md"), "")
-        if not rtext:
-            f.fail("缺少 review.md")
-        elif "不可交付" in rtext and "修改后可交付" not in rtext:
-            f.fail("复查结论为“不可交付”")
-    final = common.read(os.path.join(run_dir, "final.md"))
-    if not final:
-        f.fail("缺少 final.md")
-        return
-    _check_final(f, final, jstatus, qtype, legacy=True)
-
-
-def run_check(run_dir, judge_input_only=False):
+def run_check(run_dir):
     run_dir, run_id = common.run_paths(run_dir)
-    f = Findings()
-    run = common.load_run(run_dir, required=False)
-    if judge_input_only:
-        if not run:
-            raise common.UsageError("--judge-input-only 只用于 v10 场次；生成材料请用 debate.py judge-input（会自动预检）")
-        expected = len(judge.seat_states(run_dir, run)) if run["deliverable"] else None
-        for lvl, msg in judge.scan_judge_input(run_dir, run, run["deliverable"], expected):
-            f.add(lvl, msg)
-        kind = "仅裁判材料预检"
-    elif run:
-        check_v10(run_dir, run, f)
-        kind = "v10" + ("·产出型" if run["deliverable"] else "")
-    else:
-        check_legacy(run_dir, f)
-        kind = "旧格式"
+    f, run = Findings(), common.load_run(run_dir)
+    check_v10(run_dir, run, f)
+    kind = "v10" + ("·产出型" if run["deliverable"] else "")
     lines = [f"{lvl}  {msg}" for lvl, msg in f.items]
     lines.append(f"\n{run_id}（{kind}）：FAIL {f.count('FAIL')} 项，WARN {f.count('WARN')} 项，NOTE {f.count('NOTE')} 项")
     return (1 if f.count("FAIL") else 0), "\n".join(lines), f
@@ -455,7 +377,7 @@ def cmd_audit(run_dir, write=False):
         elif s["native_search"].get(model):
             how = "原生搜索"
         elif tasks.accepted_attempt(run["tasks"].get(f"HELPER-{seat}")):
-            how = f"检索员资料包（{s.get('helper')}）"
+            how = f"检索员资料包（{tasks.accepted_attempt(run['tasks'][f'HELPER-{seat}']).get('requested') or s.get('helper')}）"
         else:
             how = "只能打开已知网址（没有资料包）"
         out.append(f"- 席位 {seat}（{model}）：{how}")
@@ -474,7 +396,8 @@ def cmd_audit(run_dir, write=False):
     v = json.loads(common.read(os.path.join(run_dir, "verify", "verdict.json"), "null") or "null")
     out += ["", "### 裁决", ""]
     if v:
-        who = f"主持代裁（{s.get('host')}）" if v.get("host_adjudicated") else s.get("judge")
+        judged = next((a for a in run["tasks"].get("JUDGE", {}).get("attempts", []) if a["n"] == v.get("judge_attempt")), None)
+        who = f"主持代裁（{s.get('host')}）" if v.get("host_adjudicated") else common.served(judged) or s.get("judge")
         out.append(f"- 裁决者：{who}（厂商 {v.get('judge_vendor')}）")
         out.append(f"- 按判定表计算：{v['status_computed']}；交付上限：{v['status_max']}")
         out += [f"- 封顶：{c}" for c in v.get("caps", [])]

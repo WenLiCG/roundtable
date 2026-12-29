@@ -1,12 +1,10 @@
 {
   "version": 5,
   "agent_id": "roundtable",
-  "display_name": "Roundtable · Pro 模式",
   "mode": "debate",
   "language": "zh-CN",
   "lead_model": "openai/gpt-6.1-sol",
   "discussion": {
-    "skill": "roundtable",
     "seats": {
       "A": "anthropic/claude-sonnet-5-5",
       "B": "openai/gpt-6.1-sol",
@@ -47,15 +45,11 @@
       }
     },
     "time_limits": {
-      "run_deadline_minutes": null,
       "hang_guard_seconds": 1800
     },
     "search": {
       "native": {},
       "helper_model": "anthropic/claude-sonnet-5-5"
     }
-  },
-  "records": {
-    "discussions": "pro/debates/"
   }
 }

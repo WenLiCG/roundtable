@@ -29,6 +29,76 @@ class Reliability(Base):
             self.write(source,'来源快照 · 对应台账 E1\n定位摘录：alpha beta gamma\n\n'+body)
             self.assertFalse(coverage.coverage(run,led)['K1']['covered'])
 
+    def test_counter_snapshot_without_support_preserves_refutation(self):
+        run = self.prepared()
+        path = os.path.join(run, 'ledger.md')
+        text = common.read(path).replace('支持 K1', '反对 K1').replace('等级 A', '等级 D')
+        text = text.replace('等级 D', '等级 A', 1).replace('支持 E1,E2,E3 | 反对 无', '支持 无 | 反对 E1')
+        self.write(path, text.replace('状态 稳固', '状态 推翻'))
+        judge.cmd_judge_input(run, sources=['E1'])
+        def refuted(data):
+            data['claims'][0].update(support='无', counter='强于支持', universal_counterexample=True, label='推翻')
+        self.assertEqual(self.do_judge(run, patch=refuted)[0], 0)
+        verdict = judge.compute_verdict(run, self.run_json(run))
+        self.assertEqual(verdict['claims'][0]['computed'], '推翻')
+        self.assertFalse([msg for level, msg in judge.scan_judge_input(run, self.run_json(run), False)
+                          if level in ('WARN', 'FAIL')])
+
+    def test_partial_refutation_requires_a_cited_counter_snapshot(self):
+        for i, (cited, universal) in enumerate([(['E3'], False), (['E1', 'E3'], True), ([], False)]):
+            with self.subTest(cited=cited, universal=universal):
+                run = self.prepared(f'uncited-{i}')
+                path = os.path.join(run, 'ledger.md')
+                ledger = common.read(path).replace('支持 K1', '反对 K1').replace('反对 K1', '支持 K1', 1)
+                self.write(path, ledger.replace('支持 E1,E2,E3 | 反对 无', '支持 E1 | 反对 E2,E3'))
+                judge.cmd_judge_input(run, sources=['E1', 'E2'])
+
+                def assess(data):
+                    data['claims'][0].update(evidence=cited, universal_counterexample=universal)
+
+                counter = '弱于支持' if universal else '强于支持'
+                self.assertEqual(self.do_judge(run, support='强', counter=counter, patch=assess)[0], 0)
+                verdict = judge.compute_verdict(run, self.run_json(run))
+                row = verdict['material_coverage']['K1']
+                self.assertEqual(row['covered'], ['E1', 'E2'])
+                self.assertEqual(row['missing'], ['E3'])
+                self.assertEqual(verdict['claims'][0]['computed'], '未核验')
+                self.assertEqual(verdict['status_max'], '无法形成可靠结论')
+
+    def test_non_weighted_snapshot_cannot_replace_missing_support(self):
+        for grade in ('D', '未核验', 'A | 核验 未核验'):
+            with self.subTest(grade=grade):
+                run = self.prepared('grade-' + str(len(grade)))
+                path = os.path.join(run, 'ledger.md')
+                self.write(path, common.read(path).replace('等级 A', '等级 ' + grade, 1))
+                judge.cmd_judge_input(run, sources=['E1'])
+                self.assertEqual(self.do_judge(run)[0], 0)
+                verdict = judge.compute_verdict(run, self.run_json(run))
+                self.assertEqual(verdict['claims'][0]['computed'], '未核验')
+                self.assertEqual(verdict['status_max'], '无法形成可靠结论')
+                row = verdict['material_coverage']['K1']
+                self.assertNotIn('E1', row['valid_support'])
+                self.assertFalse(row['support_covered'])
+                self.assertFalse(row['complete'])
+
+    def test_only_unweighted_material_is_not_complete(self):
+        run = self.prepared()
+        path = os.path.join(run, 'ledger.md')
+        ledger = common.read(path)
+        for grade in ('D', '未核验'):
+            with self.subTest(grade=grade):
+                self.write(path, ledger.replace('等级 A', '等级 ' + grade))
+                _, report = judge.cmd_judge_input(run, sources=['E1'])
+                row = self.run_json(run)['judge_input']['coverage']['K1']
+                self.assertFalse(row['complete'])
+                self.assertFalse(row['support_covered'])
+                self.assertIn('WARN  K1 材料覆盖不足', report)
+
+    def test_seat_ids_are_not_global_evidence(self):
+        ledger = '## 证据台账\n- E3 | 支持 K1 | 等级 A\n## 主张台账\n- K1 | 事实 | 支持 A-E3 | 状态 稳固'
+        self.assertTrue(judge.lint_ledger(ledger))
+        self.assertEqual(judge._ids_after(['支持 A-E3, E4a'], '支持', 'E'), {'E4a'})
+
     def test_honest_insufficient_grade(self):
         run=self.prepared(); judge.cmd_judge_input(run)
         self.assertEqual(self.do_judge(run)[0],0)
@@ -56,7 +126,7 @@ class Reliability(Base):
         self.assertIn(self.src,prompt); self.assertIn('0（不做外部检索）',prompt)
         tasks.cmd_failed(run,'VERIFY-1','cancelled','test')
         for seat in 'ABC': self.do_seat(run,seat)
-        self.assertNotIn('不能搜索，也没有检索员资料包',check.run_check(run)[1])
+        self.assertNotIn('不能自行检索，也没有检索员资料包',check.run_check(run)[1])
         self.assertIn('有依据的不需要外部检索',check.cmd_audit(run))
 
     def test_mixed_open_and_legacy_required_retrieval_disclosed(self):
@@ -64,7 +134,7 @@ class Reliability(Base):
             run=self.new_run(name=scope or 'legacy')
             if scope: tasks.cmd_material_scope(run,scope,'current API needed','current API')
             self.do_seat(run,'B')
-            self.assertIn('不能搜索，也没有检索员资料包',check.run_check(run)[1])
+            self.assertIn('不能自行检索，也没有检索员资料包',check.run_check(run)[1])
             with self.assertRaises(common.UsageError): tasks.cmd_material_scope(run,'local-complete','late')
 
     def test_skeleton_same_material_resume_new_material_generation(self):
@@ -76,8 +146,7 @@ class Reliability(Base):
         self.assertIn('未完成稿',common.read(os.path.join(run,self.attempt(run,'JUDGE')['task_file'])))
         tasks.cmd_dispatched(run,'JUDGE','anthropic/claude-opus-5-5','retry'); tasks.cmd_failed(run,'JUDGE','interrupted','stopped')
         self.append(os.path.join(run,'ledger.md'),'\nnew material\n'); judge.cmd_judge_input(run,sources=['E1'])
-        with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',{},retry=True,force=True)
-        tasks.cmd_task(run,'JUDGE',{'NEW_MATERIALS':'1'})
+        tasks.cmd_task(run,'JUDGE',{},retry=True)
         self.assertEqual(self.attempt(run,'JUDGE')['gen'],2)
         self.assertNotIn('未完成稿接着写',common.read(os.path.join(run,self.attempt(run,'JUDGE')['task_file'])))
 
@@ -120,6 +189,8 @@ class Reliability(Base):
                 self.assertIsNone(archive.testzip())
                 manifest=json.loads(archive.read(release.ARC_ROOT+release.RELEASE_FILE))
                 self.assertEqual(manifest['version'],release.package_version())
+                self.assertTrue({'.gitignore','README.md'}.issubset(manifest['files']))
+                self.assertFalse(any(rel.startswith('hosts/') for rel in manifest['files']))
                 for rel,digest in manifest['files'].items():
                     self.assertEqual(common.sha256_bytes(archive.read(release.ARC_ROOT+rel)),digest)
             self.append(os.path.join(ws,'AGENTS.md'),'\ntampered\n')
@@ -155,12 +226,10 @@ class Reliability(Base):
     def test_accepted_judge_force_and_new_materials_never_resume(self):
         run=self.prepared(); self.judge_and_verdict(run)
         before=self.run_json(run)['tasks']['JUDGE']['attempts']
-        for opts in ({},{'NEW_MATERIALS':'1'}):
-            with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',opts,force=True)
+        with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',{},force=True)
         self.append(os.path.join(run,'ledger.md'),'\nchanged material\n')
         judge.cmd_judge_input(run,sources=['E1'])
-        for opts in ({},{'NEW_MATERIALS':'1'}):
-            with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',opts,force=True)
+        with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',{},force=True)
         self.assertEqual(self.run_json(run)['tasks']['JUDGE']['attempts'],before)
         tasks.cmd_task(run,'JUDGE',{},redo=True,reason='updated facts')
         a=self.attempt(run,'JUDGE'); self.assertEqual(a['gen'],2)
@@ -168,7 +237,6 @@ class Reliability(Base):
         tasks.cmd_dispatched(run,'JUDGE','anthropic/claude-opus-5-5','replacement')
         tasks.cmd_failed(run,'JUDGE','interrupted','partial')
         with self.assertRaises(common.UsageError): judge.compute_verdict(run,self.run_json(run))
-        with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',{'NEW_MATERIALS':'1'},force=True)
         tasks.cmd_task(run,'JUDGE',{},retry=True)
         self.assertEqual(self.attempt(run,'JUDGE')['gen'],2)
 

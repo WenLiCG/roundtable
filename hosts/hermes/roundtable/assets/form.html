@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>召集圆桌</title>
+<style>
+  :root { --fg: var(--foreground, #1f2328); --dim: var(--muted-foreground, #59636e); --line: var(--border, #d0d7de);
+          --hi: var(--accent, #0969da); --box: var(--card, transparent); }
+  * { box-sizing: border-box; }
+  form { color: var(--fg); font-size: 14px; line-height: 1.5; padding: 2px 2px 6px; }
+  .q { color: var(--dim); margin: 0 0 14px; overflow-wrap: anywhere; }
+  fieldset { border: 0; margin: 0 0 14px; padding: 0; min-width: 0; }
+  legend { padding: 0; margin-bottom: 6px; font-weight: 600; }
+  .pick { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pick label { position: relative; border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; background: var(--box); }
+  .pick input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  .pick label:has(:checked) { border-color: var(--hi); box-shadow: inset 0 0 0 1px var(--hi); }
+  .pick label:has(:focus-visible), select:focus-visible, .text:focus-visible, button:focus-visible { outline: 2px solid var(--hi); outline-offset: 2px; }
+  .pick small { display: block; color: var(--dim); }
+  .seat { display: grid; grid-template-columns: minmax(7em, 10em) minmax(0, 1fr); gap: 4px 10px; align-items: center; margin-bottom: 6px; }
+  .seat span { color: var(--dim); }
+  .seat b { color: var(--fg); margin-right: 6px; }
+  select, .text { width: 100%; min-width: 0; font: inherit; color: var(--fg); background: var(--box); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+  .text { grid-column: 2; }
+  .end { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+  button { font: inherit; font-weight: 600; color: var(--fg); background: var(--box); border: 1px solid var(--hi); border-radius: 8px; padding: 7px 18px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  .note { color: var(--dim); margin: 10px 0 0; }
+  #msg { margin: 8px 0 0; overflow-wrap: anywhere; }
+  #msg:empty { display: none; }
+  @media (max-width: 420px) { .seat { grid-template-columns: 1fr; } .text { grid-column: 1; } }
+</style>
+<form id="f">
+  <p class="q" id="q"></p>
+  <fieldset><legend>模式</legend><div class="pick">
+    <label><input type="radio" name="mode" value="lite">Lite<small>最快，各方互相表态，脚本统计共识</small></label>
+    <label><input type="radio" name="mode" value="plus" checked>Plus<small>分角色，匿名互审改稿，Hermes 整理分歧</small></label>
+    <label><input type="radio" name="mode" value="pro">Pro<small>最慢，逐条核对出处，裁判按证据下结论</small></label>
+  </div></fieldset>
+  <fieldset><legend id="turns">轮数（含第一轮独立作答）</legend><div class="pick" id="rounds"></div></fieldset>
+  <fieldset><legend>参加的 AI（2–6 个）</legend><div id="seats"></div></fieldset>
+  <fieldset id="own" hidden><legend>裁判和终稿复查</legend></fieldset>
+  <div class="end"><button type="button" id="go">开始讨论</button><span id="sum" aria-live="polite"></span></div>
+  <p id="msg" role="status"></p>
+  <p class="note" id="gaps"></p>
+</form>
+<script>
+const DATA = /*DATA*/null;
+const $ = id => document.getElementById(id), el = (tag, props, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+const OTHER = '手动填写…', form = $('f'), rows = [];
+$('q').textContent = '问题：' + DATA.question;
+for (let n = 1; n <= 5; n++) $('rounds').append(el('label', {}, el('input', { type: 'radio', name: 'rounds', value: n, checked: n === DATA.last.rounds }), String(n)));
+form.elements.mode.value = DATA.last.mode;
+// 一行：名字、型号下拉框，选“手动填写”时多一个输入框
+function row(box, name, title, blank, want = '') {
+  const pick = el('select', { ariaLabel: `${title}的型号` }, el('option', { value: '' }, blank));
+  for (const g of DATA.groups) if (g.models.length) pick.append(el('optgroup', { label: g.label }, ...g.models.map(m => el('option', { value: m.id }, m.note))));
+  pick.append(el('option', { value: OTHER }, OTHER));
+  const text = el('input', { className: 'text', hidden: true, placeholder: '入口/型号，例如 claude/claude-opus-5-6', ariaLabel: `${title}手动填写的型号` });
+  pick.value = want;
+  if (want && pick.value !== want) { pick.value = OTHER; text.value = want; }
+  $(box).append(el('div', { className: 'seat' }, name, pick, text));
+  return { name, pick, text, get model() { return pick.value === OTHER ? text.value.trim() : pick.value; } };
+}
+for (const seat of 'ABCDEF') rows.push(Object.assign(row('seats', el('span', {}, el('b', {}, seat), ''), `席位 ${seat} `, '不参加', DATA.last.seats[seat]), { seat }));
+const own = { judge: row('own', el('span', {}, '裁判'), '裁判', '自动（优先选没参加讨论的厂商）', DATA.last.roles.judge),
+              review: row('own', el('span', {}, '终稿复查'), '终稿复查', '和裁判相同', DATA.last.roles.review) };
+const gaps = DATA.groups.filter(g => g.unavailable).map(g => `${g.label}：${g.unavailable}`);
+$('gaps').textContent = '问题会发给所选的 AI，用的是本机已登录的账号。' + (gaps.length ? '暂时不可用：' + gaps.join('；') + '。' : '');
+function state() {
+  const mode = form.elements.mode.value, rounds = +form.elements.rounds.value, on = rows.filter(r => r.pick.value), n = on.length;
+  const models = on.map(r => r.model), extra = mode === 'pro' ? Object.entries(own) : [];
+  const bad = [...models, ...extra.filter(([, r]) => r.pick.value).map(([, r]) => r.model)].find(m => !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/:-]+$/.test(m));
+  const error = on.length < 2 ? '至少选 2 个 AI' : bad !== undefined ? '手动填写的型号要写成 入口/型号' : new Set(models).size < on.length ? '同一个型号只能选一次' : '';
+  const once = models.filter(m => DATA.groups.some(g => m.startsWith(g.route + '/') && g.opens_pages === false)).length + 1; // 同 pro.py 的 expected_calls
+  const calls = mode === 'lite' ? n * rounds + n : mode === 'plus' ? n * rounds : rounds > 1 ? `${once + n}–${once + n * rounds}` : once + n;
+  const args = [`--mode ${mode} --rounds ${rounds}`, ...on.map(r => `--seat ${r.seat}=${r.model}`), ...extra.map(([k, r]) => `--${k}=${r.model}`), DATA.args].join(' ');
+  return { mode, error, calls, text: '圆桌开始（按 roundtable 技能第 3 步）：' + args };
+}
+function draw() {
+  const s = state();
+  for (const r of [...rows, ...Object.values(own)]) r.text.hidden = r.pick.value !== OTHER;
+  for (const r of rows) r.name.lastChild.textContent = (DATA.roles[s.mode] || {})[r.seat] || '';
+  $('own').hidden = s.mode !== 'pro';
+  $('turns').textContent = s.mode === 'pro' ? '最多几轮（含第一轮独立作答，证据够了会提前裁决）' : '轮数（含第一轮独立作答）';
+  $('sum').textContent = s.error || `预计调用 ${s.calls} 次，${s.mode === 'pro' ? '补充核验、失败重试和 Hermes 自己的用量另计' : '失败重试另计'}`;
+  $('go').disabled = !!s.error;
+}
+form.addEventListener('input', draw);
+// 聊天里的 iframe 不允许提交表单（没有 allow-forms），submit 事件不会触发，所以只用按钮点击。
+$('go').addEventListener('click', async () => {
+  const s = state();
+  if (s.error) return;
+  $('go').disabled = true;
+  // 在聊天里显示时有 hermes.send；单独打开这个文件时没有，就给出可以粘贴的文字。
+  const ack = window.hermes ? await window.hermes.send(s.text) : { ok: false };
+  if (ack.ok) { for (const x of form.elements) x.disabled = true; $('msg').textContent = '已提交。讨论在后台进行，结束后结果会发到这个对话里。'; return; }
+  $('go').disabled = false;
+  $('msg').textContent = (window.hermes ? '没能自动发送。' : '') + '请把这行发到聊天里：' + s.text;
+});
+draw();
+</script>
+</html>

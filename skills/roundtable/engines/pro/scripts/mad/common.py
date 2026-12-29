@@ -1,5 +1,7 @@
 """公共工具：路径、设置、run.json、日志与文本分节。"""
 import datetime as _dt
+import fcntl
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -7,7 +9,7 @@ import re
 import sys
 import tempfile
 
-SKILL_VERSION = "10.6"
+SKILL_VERSION = "10.8"
 SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKILL_DIR = os.path.dirname(SCRIPTS_DIR)
 REF_DIR = os.path.join(SKILL_DIR, "references")
@@ -16,6 +18,8 @@ ROUNDTABLE_DIR = os.path.dirname(os.path.dirname(SKILL_DIR))  # skills/roundtabl
 SHARED_DIR = os.path.join(ROUNDTABLE_DIR, "scripts")           # 三种模式共用的话题设置
 if SHARED_DIR not in sys.path:
     sys.path.insert(1, SHARED_DIR)
+from markdown_fences import fenced_lines  # noqa: E402
+
 WORKSPACE = os.path.dirname(os.path.dirname(ROUNDTABLE_DIR))   # 智能体工作区根目录（话题设置、相对路径、成员 cwd）
 DATA_DIR = os.path.join(WORKSPACE, "pro")                      # Pro 模式的设置与记录
 HOST_DIR = os.path.join(DATA_DIR, ".host")  # 运行时按属性读取，测试可以替换
@@ -41,7 +45,7 @@ DEFAULT_SETTINGS = {
         "max_judge_returns": 1,
         "retrieval_limits": {**{s: {"R0": 15, "debate": 8} for s in ("A", "B", "C")},
                              **{s: {"R0": 10, "debate": 6} for s in ("D", "E", "F")}},
-        "time_limits": {"run_deadline_minutes": None, "hang_guard_seconds": 1800},
+        "time_limits": {"hang_guard_seconds": 1800},
         "search": {"native": {}, "helper_model": None},
     },
 }
@@ -102,22 +106,24 @@ def sha256_or_none(path):
     return sha256_file(path) if os.path.isfile(path) else None
 
 
-def fingerprint_dir(path):
-    """目录指纹：按相对路径排序后对路径和内容一起取哈希。"""
+def fingerprint_dir(path, files=None):
+    """目录指纹：对相对路径和内容一起取哈希。写了 files 就只算这些文件。"""
+    if files is None:
+        files = []
+        for root, dirs, names in os.walk(path):
+            dirs.sort()
+            files += [os.path.join(root, n) for n in sorted(names)]
     h = hashlib.sha256()
-    for root, dirs, files in os.walk(path):
-        dirs.sort()
-        for name in sorted(files):
-            full = os.path.join(root, name)
-            rel = os.path.relpath(full, path).replace(os.sep, "/")
-            h.update(rel.encode() + b"\0")
-            with open(full, "rb") as f:
-                h.update(hashlib.sha256(f.read()).digest())
+    for full in files:
+        h.update(os.path.relpath(full, path).replace(os.sep, "/").encode() + b"\0")
+        with open(full, "rb") as f:
+            h.update(hashlib.sha256(f.read()).digest())
     return h.hexdigest()
 
 
 def settings():
-    data = json.loads(read(os.path.join(DATA_DIR, "team-settings.json"), "{}") or "{}")
+    import topic_selection
+    data = topic_selection.read_settings(os.path.join(DATA_DIR, "team-settings.json"))
     merged = json.loads(json.dumps(DEFAULT_SETTINGS))
     merged.update({k: v for k, v in data.items() if k != "discussion"})
     disc = data.get("discussion", {})
@@ -126,8 +132,6 @@ def settings():
             merged["discussion"][key].update(value)
         else:
             merged["discussion"][key] = value
-    if "tool_limits" in disc and "retrieval_limits" not in disc:  # v4 设置的旧字段名
-        merged["discussion"]["retrieval_limits"].update(disc["tool_limits"])
     return merged
 
 
@@ -135,14 +139,22 @@ def vendor(model):
     if not model:
         return "unknown"
     prefix, _, _ = model.partition("/")
+    if prefix == "hermes":  # hermes/<provider>/<model>；经 openrouter 这类中转的，后面还有一段厂商名
+        return vendor("/".join(model.split("/")[1:][-2:]))
     if prefix in VENDOR_PREFIX:
         return VENDOR_PREFIX[prefix]
     low = model.lower()
     for key, ven in (("claude", "anthropic"), ("sonnet", "anthropic"), ("opus", "anthropic"),
-                     ("gpt", "openai"), ("codex", "openai"), ("deepseek", "deepseek"), ("gemini", "google")):
+                     ("gpt", "openai"), ("codex", "openai"), ("deepseek", "deepseek"), ("gemini", "google"), ("grok", "xai")):
         if key in low:
             return ven
     return prefix or low
+
+
+def served(attempt):
+    """这一次实际作答的型号；宿主说不出来（写了“未报告”）时，按请求的算。"""
+    a = attempt or {}
+    return a.get("resolved") if a.get("resolved") not in (None, "", "未报告") else a.get("requested")
 
 
 def run_paths(run_dir):
@@ -150,13 +162,19 @@ def run_paths(run_dir):
     return run_dir, os.path.basename(run_dir)
 
 
-def load_run(run_dir, required=True):
+def load_run(run_dir):
     data = read(os.path.join(run_dir, "run.json"))
     if data is None:
-        if required:
-            raise UsageError(f"{run_dir} 没有 run.json；先运行 debate.py init")
-        return None
+        raise UsageError(f"{run_dir} 没有 run.json；先运行 debate.py init")
     return json.loads(data)
+
+
+@contextmanager
+def run_lock(run_dir):
+    """同一场的命令排队执行：每条命令都整份读出 run.json，改完再整份写回。"""
+    with open(os.path.join(run_dir, "run.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def save_run(run_dir, run):
@@ -174,7 +192,7 @@ def attempt_rel(rel, n):
 
 
 def is_attempt_file(name):
-    return bool(ATTEMPT_RE.search(name)) or name.endswith(".interrupted.md")
+    return bool(ATTEMPT_RE.search(name))
 
 
 def fold_ids(text):
@@ -193,17 +211,13 @@ def heading_name(line):
 
 
 def _heading_spans(text):
-    """[(标题名, 标题行起点, 正文起点, 本节终点)]，只看二级标题。"""
-    spans, pos, cur = [], 0, None
-    for line in text.splitlines(keepends=True):
-        if line.startswith("## "):
-            if cur:
-                spans.append((cur[0], cur[1], cur[2], pos))
-            cur = (heading_name(line.rstrip("\r\n")), pos, pos + len(line))
+    """[(标题名, 标题行起点, 正文起点, 本节终点)]，只看代码块外的二级标题。"""
+    heads, pos = [], 0
+    for line, (_, fenced) in zip(text.splitlines(keepends=True), fenced_lines(text)):
+        if not fenced and line.startswith("## "):
+            heads.append((heading_name(line.rstrip("\r\n")), pos, pos + len(line)))
         pos += len(line)
-    if cur:
-        spans.append((cur[0], cur[1], cur[2], pos))
-    return spans
+    return [(*head, end) for head, end in zip(heads, [h[1] for h in heads[1:]] + [pos])]
 
 
 def sections(text):

@@ -44,6 +44,10 @@
 
 `debate.py check` 发现 Claude 记忆目录里出现新文件时会给 WARN，要先删掉再交付。
 
+## Hermes、终端等由脚本派发的宿主
+
+用 `discuss.py batch` 直接调用各家 CLI，不需要宿主有子代理。做法见 [scripted.md](scripted.md)。
+
 ## 其他有子代理的宿主（Claude Code 等）
 
 - 每席每轮派一个新的子代理，prompt 就是任务文件的内容，可以指定模型。同一厂商的不同模型，独立性只能算一家厂商。

@@ -1,12 +1,12 @@
-import importlib.util
+"""Lite 和 Plus 共用的篇幅规则。"""
 import json
-from pathlib import Path
+import sys
 import unittest
+from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("local_length_policy", HERE / "length_policy.py")
-length = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(length)
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE))
+import length_policy as length  # noqa: E402
 
 class LengthPolicyTest(unittest.TestCase):
     def test_shared_rendered_fixtures(self):

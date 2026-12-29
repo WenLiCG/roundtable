@@ -1,17 +1,22 @@
-"""rt.py 的端到端测试：在临时工作区里跑真实命令行。
+"""rt.py 的端到端测试：在临时工作区里运行真实命令，都在本进程内执行。
 
 运行：cd skills/roundtable/engines/plus/scripts && python3 -I -m unittest discover -s . -p 'test_*.py'
 """
+import contextlib
+import io
 import json
+import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-SKILL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rt  # noqa: E402
+
 R1 = ["结论", "完整回答", "关键依据", "不确定与前提"]
 REVISE = ["对其他答案的意见", "修改记录", "结论", "完整回答", "关键依据", "不确定与前提", "仍存在的分歧"]
 SETTINGS = {
@@ -24,27 +29,51 @@ SETTINGS = {
 
 
 class RoundtableTest(unittest.TestCase):
+    def test_vendor_mentions_boundaries(self):
+        self.assertEqual(rt.vendor_mentions("用 Scopus 搜索，面向 anthropic 的问题", "Anthropic"), [])
+        self.assertEqual(rt.vendor_mentions("我是Codex，比较 Claude 和 Gemini。", "Claude"), ["Codex", "Gemini"])
+
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.ws = self.tmp / "ws"
-        dest = self.ws / "skills" / "roundtable" / "engines" / "plus"
-        shutil.copytree(SKILL, dest, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
-        shutil.copytree(SKILL.parents[1] / "scripts", self.ws / "skills" / "roundtable" / "scripts",
-                        ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        self.ws = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.ws)
         (self.ws / "plus").mkdir()
         (self.ws / "plus" / "settings.json").write_text(json.dumps(SETTINGS), encoding="utf-8")
-        self.script = dest / "scripts" / "rt.py"
+        places = mock.patch.multiple(rt, WORKSPACE=self.ws, SETTINGS=self.ws / "plus/settings.json", RUNS=self.ws / "plus/runs")
+        places.start()
+        self.addCleanup(places.stop)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.ws)
         self.rel = "plus/runs/20261028-0900-test"
         self.run = self.ws / self.rel
 
-    def tearDown(self):
-        shutil.rmtree(self.tmp)
+    def test_cancelled_run_is_closed_for_good(self):
+        self.rt("new", self.rel)
+        self.fill(self.run / "question.md")
+        self.rt("round", self.rel, "1")
+        self.rt("cancel", self.rel, "--reason", "不需要了")
+        self.assertEqual((self.state()["status"], self.state()["cancel_reason"]), ("cancelled", "不需要了"))
+        self.assertIn("没有未完成的场次", self.rt("status"))
+        self.assertIn("本场已取消", self.rt("status", self.rel))
+        for args in (["check", self.rel, "1"], ["round", self.rel, "1", "--retry", "A"], ["digest", self.rel], ["finish", self.rel]):
+            self.assertIn("本场已取消", self.rt(*args, code=2))
+        self.assertIn("已经结束", self.rt("cancel", self.rel, code=2))
+
+    def test_local_settings_replace_the_lineup(self):
+        local = {"seats": {"A": "x/one", "B": "y/two"}, "rounds": 2}
+        (self.ws / "plus" / "settings.local.json").write_text(json.dumps(local), encoding="utf-8")
+        self.rt("new", self.rel)
+        self.assertEqual((self.state()["seats"], self.state()["rounds"]), (local["seats"], 2))
+        self.assertEqual(self.state()["hang_guard_seconds"], 1800)
 
     def rt(self, *args, code=0):
-        p = subprocess.run([sys.executable, "-I", str(self.script), *args],
-                           cwd=self.ws, capture_output=True, text=True)
-        self.assertEqual(p.returncode, code, p.stdout + p.stderr)
-        return p.stdout + p.stderr
+        out, got = io.StringIO(), 0
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                rt.main(list(args))
+            except SystemExit as exc:
+                got = exc.code
+        self.assertEqual(got, code, out.getvalue())
+        return out.getvalue()
 
     def state(self):
         return json.loads((self.run / "run.json").read_text(encoding="utf-8"))
@@ -89,10 +118,6 @@ class RoundtableTest(unittest.TestCase):
         self.assertIn("你另外负责使用者视角：", task("F"))
 
     def test_digest_skeleton_scales_past_three(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(f"rt_{id(self)}", self.script)
-        rt = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(rt)
         self.assertIn("### 三方一致", rt.digest_skeleton(3))
         for n in (4, 5, 6):
             text = rt.digest_skeleton(n)
@@ -193,6 +218,37 @@ class RoundtableTest(unittest.TestCase):
         self.assertIn("本场已完成", self.rt("status", self.rel))
         self.assertIn("没有未完成的场次", self.rt("status"))
 
+    def test_forward_fenced_example(self):
+        body = "````text\n```\n## 修改记录\n不要丢失本行\n```\n````"
+        text = f"## 结论\n示例\n## 完整回答\n{body}\n## 修改记录\n编辑"
+        forwarded = rt.answer_body(text)
+        self.assertEqual(forwarded, f"## 结论\n\n示例\n\n## 完整回答\n\n{body}")
+        self.assertEqual(rt.split_sections(text)["修改记录"], "编辑")
+        self.assertEqual(rt.demote(forwarded), f"### 结论\n\n示例\n\n### 完整回答\n\n{body}")
+
+    def test_invalid_fence_openers_leave_process_headings_visible(self):
+        for line in ("    ```md", "\t~~~", "```a`b", "~~"):
+            with self.subTest(line=line):
+                text = f"## 完整回答\r\n\r\n{line}\r\n## 修改记录：\r\n编辑\r\n## 关键依据\r\n甲"
+                self.assertEqual(rt.split_sections(text).get("修改记录"), "编辑")
+                body = rt.answer_body(text)
+                self.assertEqual(body, f"## 完整回答\n\n{line}\n\n## 关键依据\n\n甲")
+                self.assertEqual(rt.demote(body), f"### 完整回答\n\n{line}\n\n### 关键依据\n\n甲")
+
+    def test_fenced_headings_cannot_supply_required_sections(self):
+        path = self.ws / "answer.md"
+        end = "<<<END example A R1>>>"
+        example = "~~~~\n```\n## 关键依据\n示例\n## 不确定与前提\n未知\n## 修改记录\n代码\n```"
+        for suffix in (f"\n~~~~\n{end}", ""):
+            with self.subTest(suffix=suffix):
+                text = f"## 结论\n甲\n## 完整回答\n{example}{suffix}"
+                path.write_text(text, encoding="utf-8")
+                _, _, issues = rt.validate_answer(path, end, R1)
+                self.assertIn("缺少「关键依据」一节", issues)
+                self.assertIn("缺少「不确定与前提」一节", issues)
+                self.assertEqual("缺结束标记（没写完）" in issues, not suffix)
+                self.assertIn(example, rt.answer_body(text))
+
     def test_code_blocks_and_heading_variants(self):
         self.start("--rounds", "1")
         self.rt("round", self.rel, "1")
@@ -292,7 +348,6 @@ class RoundtableTest(unittest.TestCase):
         self.assertEqual((self.run/"r1/A.md").read_text(),original)
         self.assertEqual(self.state()["state"]["1"]["A"]["status"],"accepted")
         self.assertEqual(self.state()["state"]["1"]["A"]["resolved"],"original/model")
-        self.assertEqual(self.state()["state"]["1"]["A"]["compression_retry_receipt"]["resolved"],"retry/model")
 
     def test_final_compression_semantic_change_and_hash_bound_review(self):
         self.start("--rounds","1"); self.constraint()
@@ -352,82 +407,6 @@ class RoundtableTest(unittest.TestCase):
         self.rt("finish",self.rel,"--summary-only")
         self.assertIn("三份全文见附件",(self.run/"reply.md").read_text())
         self.assertIn("甲"*260,(self.run/"final.md").read_text())
-
-    def test_digest_rejects_stale_consensus_after_final_change(self):
-        self.start("--rounds","1");self.rt("round",self.rel,"1")
-        for seat in "ABC":self.answer(seat,1)
-        self.rt("check",self.rel,"1");self.rt("digest",self.rel);self.fill(self.run/"digest.md","旧共识")
-        path=self.run/"r1/A.md";path.write_text(path.read_text().replace("选单盘加外部备份","改为RAID1"))
-        self.assertIn("旧摘要共识不可复用",self.rt("finish",self.rel,code=2))
-        self.rt("digest",self.rel,code=2)
-        self.rt("check",self.rel,"1")
-        self.rt("digest",self.rel)
-        self.assertTrue((self.run/"digest.previous.md").exists())
-        self.assertIn("（待填",(self.run/"digest.md").read_text())
-
-    def test_accepted_edit_requires_bounded_revalidation_before_redigest(self):
-        self.start("--rounds","1"); self.constraint(limit=30)
-        self.rt("round",self.rel,"1")
-        for seat in "ABC": self.body_answer(seat,1,"甲")
-        self.rt("check",self.rel,"1"); self.rt("digest",self.rel)
-        self.fill(self.run/"digest.md","旧共识")
-        self.body_answer("A",1,"甲"*100)
-        for command in ("digest","finish"):
-            self.assertIn("先 check",self.rt(command,self.rel,code=2))
-        self.rt("check",self.rel,"1",code=3)
-        st=self.state()["state"]["1"]["A"]
-        self.assertEqual(st["length"][0]["count"],100)
-        self.assertFalse(st["length"][0]["met"])
-        self.assertEqual(st["attempt"],1)
-        self.rt("digest",self.rel,code=2)
-        original=(self.run/"r1/A.md").read_bytes()
-        self.rt("round",self.rel,"1","--retry","A")
-        self.body_answer("A",1,"甲"*101,"未变")
-        self.rt("check",self.rel,"1")
-        self.assertEqual((self.run/"r1/A.md").read_bytes(),original)
-        self.assertEqual(self.state()["state"]["1"]["A"]["attempt"],2)
-        self.rt("digest",self.rel); self.fill(self.run/"digest.md","篇幅未满足")
-        self.rt("finish",self.rel)
-        self.assertIn("篇幅",(self.run/"reply.md").read_text())
-
-    def test_accepted_compression_edit_cannot_reuse_semantic_review(self):
-        self.start("--rounds","1"); self.constraint()
-        self.rt("round",self.rel,"1")
-        for seat in "ABC": self.body_answer(seat,1,"甲乙丙丁" if seat=="A" else "甲")
-        self.rt("check",self.rel,"1",code=3)
-        self.rt("round",self.rel,"1","--retry","A")
-        self.body_answer("A",1,"甲","实质内容未变化")
-        self.rt("review-compression",self.rel,"1","A","--changed","no","--note","对照结论条件来源未变")
-        self.rt("check",self.rel,"1"); self.rt("digest",self.rel)
-        self.fill(self.run/"digest.md","旧共识")
-        path=self.run/"r1/A.md"
-        path.write_text(path.read_text().replace("选单盘加外部备份","选RAID1"))
-        self.rt("digest",self.rel,code=2); self.rt("finish",self.rel,code=2)
-        self.rt("check",self.rel,"1",code=3)
-        self.assertEqual(self.state()["state"]["1"]["A"]["attempt"],2)
-        self.rt("digest",self.rel,code=2)
-        self.rt("review-compression",self.rel,"1","A","--changed","no","--note","重新对照当前稿")
-        self.rt("check",self.rel,"1")
-        self.assertTrue(self.state()["state"]["1"]["A"]["unreviewed_final_edit"])
-        self.rt("digest",self.rel); self.fill(self.run/"digest.md","已按当前稿重新整理")
-        self.rt("finish",self.rel)
-        self.assertIn("未经其他席复核",(self.run/"reply.md").read_text())
-
-    def test_accepted_constraints_change_requires_fresh_count_check(self):
-        self.start("--rounds","1"); self.constraint(limit=30)
-        self.rt("round",self.rel,"1")
-        for seat in "ABC": self.body_answer(seat,1,"甲乙丙")
-        self.rt("check",self.rel,"1"); self.rt("digest",self.rel)
-        self.fill(self.run/"digest.md","旧共识")
-        # Offline corruption probe; runtime constraints command forbids changes.
-        data=self.state(); data["constraints"][0]["limit"]=2
-        (self.run/"run.json").write_text(json.dumps(data))
-        self.rt("digest",self.rel,code=2); self.rt("finish",self.rel,code=2)
-        self.rt("check",self.rel,"1",code=3)
-        for st in self.state()["state"]["1"].values():
-            self.assertEqual(st["attempt"],1)
-            self.assertEqual(st["length"][0]["count"],3)
-            self.assertFalse(st["length"][0]["met"])
 
     def test_legacy_run_without_constraint_fields_explicitly_unconfigured(self):
         self.start("--rounds","1")

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
-import fcntl
 import itertools
 import json
 import os
@@ -34,24 +33,24 @@ from zoneinfo import ZoneInfo
 
 SCRIPT = Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT.parent))
-sys.path.insert(1, str(SCRIPT.parents[3] / "scripts"))  # skills/roundtable/scripts：三种模式共用的话题设置
+sys.path.insert(1, str(SCRIPT.parents[3] / "scripts"))  # skills/roundtable/scripts：共用模块
 import length_policy as length
+import materials
+from markdown_fences import demote, promote, split_sections
+import runner
+import seats as seat_routes
 import topic_selection
+from seats.openclaw import child_env, openclaw_bin
 SKILL_DIR = SCRIPT.parents[1]   # skills/roundtable/engines/lite
 WORKSPACE = SCRIPT.parents[5]   # 智能体工作区根目录：话题设置与相对路径的基准
 DATA = WORKSPACE / "lite"       # Lite 模式的默认设置与记录
 TEMPLATES = SKILL_DIR / "templates"
 SETTINGS = DATA / "settings.json"
 RUNS = DATA / "runs"
-WORK = DATA / "work"
-NODE_BIN = Path.home() / ".openclaw" / "tools" / "node" / "bin"
 INBOUND = Path.home() / ".openclaw" / "media" / "inbound"
 
-SESSION_KEY_RE = re.compile(r"^agent:[a-z0-9][a-z0-9-]*:[A-Za-z0-9:._-]+$")
-H2_RE = re.compile(r"^##(?!#)\s*(.+?)\s*[:：]?\s*$")
-FENCE_RE = re.compile(r"^\s*(```|~~~)")
+SESSION_KEY_RE = topic_selection.SESSION_KEY_RE
 MEDIA_RE = re.compile(r"media://inbound/([^\s\"'\])]+)")
-STANCE_LINE_RE = re.compile(r"^\s*(?:[-*•]\s*|\d+[.、)]\s*)?\**\s*参考\s*(\d+)\s*\**\s*[｜|:：,，]?\s*(.*)$")
 SECTIONS = ("结论", "完整回答", "本轮修改")
 TEXT_SUFFIXES = {".txt", ".md", ".markdown", ".csv", ".json", ".yaml", ".yml"}
 MAX_ATTACHMENT_CHARS = 60_000
@@ -84,7 +83,7 @@ def die(msg: str, code: int = 2):
 def load_settings() -> dict:
     if not SETTINGS.exists():
         die(f"找不到设置文件 {SETTINGS}")
-    settings = {**DEFAULTS, **json.loads(SETTINGS.read_text(encoding="utf-8"))}
+    settings = {**DEFAULTS, **topic_selection.read_settings(SETTINGS)}
     if not settings.get("seats"):
         die("settings.json 里没有 seats")
     return settings
@@ -122,57 +121,15 @@ def log(run: Path, msg: str) -> None:
         fh.write(line + "\n")
 
 
-# ---------- 调用 OpenClaw ----------
-
-def openclaw_bin() -> str:
-    if os.environ.get("RTL_OPENCLAW"):
-        return os.environ["RTL_OPENCLAW"]
-    if (NODE_BIN / "openclaw").exists():
-        return str(NODE_BIN / "openclaw")
-    return shutil.which("openclaw") or die("找不到 openclaw 命令")
-
-
-def child_env() -> dict:
-    env = dict(os.environ)
-    env["PATH"] = f"{NODE_BIN}{os.pathsep}{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
-    return env
-
-
-def call_model(model: str, prompt: Path, timeout: int) -> dict:
-    """调用一次模型，返回 {ok, text, model, seconds, error}。"""
-    WORK.mkdir(parents=True, exist_ok=True)
-    cmd = [openclaw_bin(), "agent", "exec", "--model", model, "--json", "--timeout", str(timeout),
-           "--cwd", str(WORK), "--message-file", str(prompt)]
-    started = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 300, cwd=WORK, env=child_env())
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "text": "", "model": None, "seconds": round(time.monotonic() - started),
-                "error": f"{timeout} 秒内没有结束"}
-    seconds = round(time.monotonic() - started)
-    try:
-        envelope = json.loads(proc.stdout) if proc.stdout.strip() else {}
-    except json.JSONDecodeError:
-        envelope = {}
-    text = (envelope.get("final") or "").strip()
-    actual = f"{envelope['provider']}/{envelope['model']}" if envelope.get("provider") and envelope.get("model") else None
-    if proc.returncode == 0 and envelope.get("ok") is True and text:
-        return {"ok": True, "text": text, "model": actual, "seconds": seconds, "error": None}
-    err = envelope.get("error")
-    err = err.get("message") if isinstance(err, dict) else err
-    if not err:
-        tail = [ln for ln in proc.stderr.splitlines() if ln.strip()]
-        err = tail[-1] if tail else ("回复为空" if proc.returncode == 0 else f"退出码 {proc.returncode}")
-    return {"ok": False, "text": "", "model": actual, "seconds": seconds, "error": str(err)[:300]}
-
+# ---------- 调用模型与 OpenClaw ----------
 
 def ask_seat(model: str, prompt: Path, timeout: int) -> dict:
-    """失败或空回复时重试一次。"""
-    first = call_model(model, prompt, timeout)
-    if first["ok"]:
-        return {**first, "attempts": 1}
-    retry = call_model(model, prompt, timeout)
-    return {**retry, "attempts": 2, "error": None if retry["ok"] else (retry["error"] or first["error"])}
+    """调用失败时重试一次。"""
+    for attempts in (1, 2):
+        result = seat_routes.ask(model, read(prompt), timeout)
+        if result["ok"]:
+            break
+    return {**result, "attempts": attempts}
 
 
 def gateway_call(method: str, params: dict, timeout_ms: int = 30_000) -> tuple[bool, object]:
@@ -205,10 +162,9 @@ def gateway_call(method: str, params: dict, timeout_ms: int = 30_000) -> tuple[b
         return True, {}
 
 
-def inject_message(session_key: str, text: str, attempts: int = 1) -> bool:
-    """Best-effort progress, never blindly retry uncertain transport failures."""
-    status, _ = send_part(session_key, text)
-    return status == "confirmed"
+def inject_message(session_key: str, text: str) -> None:
+    """把一行进度贴回对话；没贴上就算了，不重发。"""
+    send_part(session_key, text)
 
 
 # ---------- 问题 ----------
@@ -294,21 +250,10 @@ def render(name: str, values: dict) -> str:
 
 def parse_answer(text: str) -> dict[str, str]:
     """按「结论 / 完整回答 / 本轮修改」切分；其他二级标题算作所在小节的内容，代码块里的 # 不算标题。"""
-    parts: dict[str, list[str]] = {name: [] for name in SECTIONS}
-    current, in_fence = None, False
-    for line in text.splitlines():
-        if not in_fence:
-            m = H2_RE.match(line)
-            if m and m.group(1).strip() in SECTIONS:
-                current = m.group(1).strip()
-                continue
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-        if current:
-            parts[current].append(line)
-    out = {name: "\n".join(lines).strip() for name, lines in parts.items()}
-    if not out["结论"] and not out["完整回答"]:
-        out["完整回答"] = text.strip()
+    out = split_sections(text, titles=SECTIONS)
+    if not out["完整回答"]:
+        # 标题省略时保留结论之前的正文；仍然排除「本轮修改」。
+        out = split_sections("## 完整回答\n" + promote(text, SECTIONS), titles=SECTIONS)
     return out
 
 
@@ -323,18 +268,6 @@ def conclusion_of(text: str, limit: int = 300) -> str:
     p = parse_answer(text)
     flat = " ".join((p["结论"] or p["完整回答"]).split())
     return flat if len(flat) <= limit else flat[:limit] + "…"
-
-
-def demote(text: str) -> str:
-    """标题全部降一级，嵌进汇总时层级不乱。"""
-    out, in_fence = [], False
-    for line in text.splitlines():
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-        elif not in_fence and re.match(r"^#{1,5}\s", line):
-            line = "#" + line
-        out.append(line)
-    return "\n".join(out)
 
 
 def refs_block(texts: list[str]) -> str:
@@ -367,28 +300,26 @@ def final_rounds(data: dict) -> dict[str, int]:
 def run_jobs(run: Path, data: dict, jobs: dict[str, Path], record) -> None:
     if not jobs:
         return
-    timeout = int(data["hang_guard_seconds"]) or 172_800
     with cf.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-        futures = {pool.submit(ask_seat, data["seats"][seat], task, timeout): seat for seat, task in jobs.items()}
+        futures = {pool.submit(ask_seat, data["seats"][seat], task, data["hang_guard_seconds"]): seat for seat, task in jobs.items()}
         for future in cf.as_completed(futures):
-            seat = futures[future]
-            try:
-                result = future.result()
-            except Exception as exc:  # 单个线程出意外，不拖垮整场
-                result = {"ok": False, "text": "", "model": None, "seconds": 0, "attempts": 1, "error": f"脚本错误：{exc}"}
-            record(seat, result)
+            record(futures[future], future.result())
             save_run(run, data)
 
 
-def run_round(run: Path, data: dict, n: int) -> None:
+def run_round(run: Path, data: dict, n: int) -> bool:
+    """跑一轮。返回这次有没有问过谁：续跑时，已经做完的轮次不再问。"""
     seats = active_seats(data, n)
-    question = read(run / "question.md").strip()
     state = data["state"].setdefault(str(n), {})
+    pending = [s for s in seats if not (state.get(s, {}).get("ok") and answer_file(run, n, s).is_file())]
+    if not pending:
+        return False
+    question = read(run / "question.md").strip() + materials.appendix(run)
+    values = {"QUESTION": question, "LANG": data["language"], "ROUND": str(n), "ROUNDS": str(data["rounds"])}
+    constraints = data.get("constraints", [])
+    previous = {s: forward_text(read(answer_file(run, n - 1, s))) for s in seats} if n > 1 else {}
     jobs = {}
-    for seat in seats:
-        if state.get(seat, {}).get("ok") and answer_file(run, n, seat).exists():
-            continue  # 续跑时，已完成的不重跑
-        values = {"QUESTION": question, "LANG": data["language"], "ROUND": str(n), "ROUNDS": str(data["rounds"])}
+    for seat in pending:
         refs: list[str] = []
         if n == 1:
             prompt = render("round1.md", values)
@@ -397,17 +328,16 @@ def run_round(run: Path, data: dict, n: int) -> None:
             random.shuffle(refs)
             prompt = render("revise.md", {
                 **values,
-                "OWN": forward_text(read(answer_file(run, n - 1, seat))),
+                "OWN": previous[seat],
                 "NOTE": data["reference_note"],
-                "REFS": refs_block([forward_text(read(answer_file(run, n - 1, r))) for r in refs]),
+                "REFS": refs_block([previous[r] for r in refs]),
                 "LAST_NOTE": "这是最后一轮，你这次的答案就是你的最终答案。" if n == data["rounds"] else "",
             })
-        constraints = data.get("constraints", length.extract_constraint(question))
         prompt += "\n" + length.DESCRIPTION + "\n"
         if constraints:
             prompt += "明确约束：" + json.dumps(constraints, ensure_ascii=False) + "\n"
             if n > 1:
-                prompt += "上一版完整回答计数：" + length.feedback(parse_answer(read(answer_file(run, n-1, seat)))["完整回答"], constraints) + "\n"
+                prompt += "上一版完整回答计数：" + length.feedback(data["state"][str(n - 1)][seat]["length"]) + "\n"
         task = run / "tasks" / f"r{n}-{seat}.md"
         task.parent.mkdir(exist_ok=True)
         task.write_text(prompt, encoding="utf-8")
@@ -422,12 +352,12 @@ def run_round(run: Path, data: dict, n: int) -> None:
             path = answer_file(run, n, seat)
             path.parent.mkdir(exist_ok=True)
             path.write_text(result["text"].rstrip() + "\n", encoding="utf-8")
-            state[seat]["answer_count"] = {"version":length.VERSION,"metric":"mixed","count":length.count_text(parse_answer(result["text"])["完整回答"])}
-            state[seat]["length"] = length.measure(parse_answer(result["text"])["完整回答"], data.get("constraints", []))
+            state[seat].update(length.answer_stats(parse_answer(result["text"])["完整回答"], constraints))
         status = "完成" if result["ok"] else f"未完成：{result['error']}"
         log(run, f"第{n}轮 {seat}：{status}（{result['seconds']} 秒，第 {result['attempts']} 次）")
 
     run_jobs(run, data, jobs, record)
+    return True
 
 
 # ---------- 表态与共识 ----------
@@ -437,9 +367,11 @@ def stance_of(head: str) -> str:
 
 
 def parse_stance(text: str, refs: list[str]) -> dict[str, dict]:
-    """Strict JSON schema. Legacy lines are retained as unknown, never inferred."""
+    """Strict JSON schema; anything else is unknown, never inferred."""
     unknown = lambda why: {"stance": "unknown", "reason": why, "differences": [], "style": []}
     views = {r: unknown("缺项或格式未确认") for r in refs}
+    fenced = re.fullmatch(r"\s*```\w*\n(.*)\n```\s*", text, re.S)  # 有的模型仍会给 JSON 套上代码块
+    text = fenced[1] if fenced else text
     try:
         def unique_object(pairs):
             obj = {}
@@ -491,10 +423,7 @@ def identity_confirmed(data: dict, seat: str) -> bool:
     requested = data.get("seats", {}).get(seat)
     actual, final_actual = st.get("model"), answer.get("model")
     # Only explicit exact identities; no short-name/provider inference.
-    aliases = data.get("model_aliases", {})
-    canonical = lambda m: aliases.get(m, m) if m else None
-    return bool(st.get("ok") and requested and actual and final_actual
-                and canonical(actual) == canonical(requested) == canonical(final_actual))
+    return bool(st.get("ok") and requested and actual == requested == final_actual)
 
 
 def run_stance(run: Path, data: dict) -> None:
@@ -503,6 +432,7 @@ def run_stance(run: Path, data: dict) -> None:
         return
     question = read(run / "question.md").strip()
     jobs = {}
+    answers = {s: forward_text(read(answer_file(run, n, s))) for s, n in finals.items()}
     for seat, n in finals.items():
         if data["stance"].get(seat, {}).get("done"):
             continue
@@ -510,8 +440,8 @@ def run_stance(run: Path, data: dict) -> None:
         random.shuffle(refs)
         prompt = render("stance.md", {
             "QUESTION": question, "LANG": data["language"],
-            "OWN": forward_text(read(answer_file(run, n, seat))),
-            "REFS": refs_block([forward_text(read(answer_file(run, finals[r], r))) for r in refs]),
+            "OWN": answers[seat],
+            "REFS": refs_block([answers[r] for r in refs]),
             "COUNT": cn(len(refs)),
             "LINES": json.dumps([{"reference": i, "status": "同意", "reason": "具体判断依据", "differences": [], "style": []} for i in range(1, len(refs)+1)], ensure_ascii=False),
         })
@@ -537,7 +467,7 @@ def run_stance(run: Path, data: dict) -> None:
 
 def views_of(data: dict, seats: list[str]) -> dict[str, dict]:
     return {s: (data.get("stance", {}).get(s, {}).get("views", {}) if identity_confirmed(data, s)
-                else {t: {"stance": "unknown", "reason": "原模型身份或历史表态格式未确认"} for t in seats if t != s}) for s in seats}
+                else {t: {"stance": "unknown", "reason": "实际模型未确认"} for t in seats if t != s}) for s in seats}
 
 
 def pair_status(views: dict, x: str, y: str) -> str:
@@ -613,14 +543,27 @@ def stance_table(data: dict, finals: dict) -> list[str]:
 
 
 def stance_reasons(data: dict, finals: dict) -> list[str]:
+    """每位对其他人的表态理由；把匿名时用的「参考 N」换回席位字母，用户才知道说的是谁。"""
     seats = list(finals)
     views = views_of(data, seats)
     out = []
     for x in seats:
+        refs = data.get("stance", {}).get(x, {}).get("refs", [])
+
+        def named(text):
+            def seat_of(m):
+                i = int(m[1])
+                return f"答案 {refs[i - 1]}" if 1 <= i <= len(refs) else m[0]
+            # “参考 2 篇文档”里的“参考”是动词，不是席位编号；“参考 1 篇幅更长”仍是在说席位
+            return re.sub(r"参考\s*(\d+)(?![\d\s]*(?:篇(?!幅)|份(?!量)|个(?![别人])|条(?![件理])))", seat_of, " ".join(text.split()))
+
         for y in seats:
             v = views[x].get(y)
             if x != y and v:
-                out.append(f"- {x} → {y}：{STANCE_ZH[v['stance']]}。{v['reason']}" + ("；实质分歧：" + json.dumps(v["differences"], ensure_ascii=False) if v.get("differences") else "") + ("；表达问题：" + "；".join(v["style"]) if v.get("style") else ""))
+                out.append(f"- **{x} 看 {y}**：{STANCE_ZH[v['stance']]}。{named(v['reason'])}")
+                out += [f"  - {diff['category']}：{named(diff['detail'])}" for diff in v.get("differences") or []]
+                if v.get("style"):
+                    out.append("  - 表达：" + "；".join(named(s).rstrip("。；") for s in v["style"]))
     return out
 
 
@@ -679,7 +622,7 @@ def build_report(run: Path, data: dict) -> dict:
              f"**问题**：{flat if len(flat) <= 80 else flat[:80] + '…'}", "", "## 各方结论", ""]
     for seat, n in finals.items():
         lines.append(f"- **{seat}**（{short(seats[seat])}）：{conclusion_of(read(answer_file(run, n, seat)))}")
-    lines += ["", "## 共识与分歧", "", "这是模型间的表态统计，不是事实正确性认证。身份未知/不一致或旧格式表态未确认。", ""]
+    lines += ["", "## 共识与分歧", "", "这是模型间的表态统计，不是事实正确性认证。实际模型未知或不一致的，记为未确认。", ""]
     lines += consensus_lines(data, finals)
     table = stance_table(data, finals)
     if table:
@@ -695,7 +638,7 @@ def build_report(run: Path, data: dict) -> dict:
                f"{demote(forward_text(read(answer_file(run, n, seat))))}\n\n</details>" for seat, n in finals.items()]
     notes = incidents(data)
     for seat, n in finals.items():
-        note = length.feedback(parse_answer(read(answer_file(run, n, seat)))["完整回答"], data.get("constraints", []))
+        note = length.feedback(data["state"][str(n)][seat]["length"])
         if note:
             notes.append(f"{seat} 终稿字数：{note}（不另加调用，未满足照实保留）")
     footer = ("运行情况：" + ("；".join(notes) if notes else "各方都完成，没有重试、缺席或模型回退")
@@ -730,11 +673,6 @@ def delivery_parts(report: dict) -> list[str]:
     return result
 
 
-def deliver(session_key: str, report: dict) -> bool:
-    """Compatibility API; durable delivery uses deliver_saved below."""
-    return all([inject_message(session_key, p, attempts=1) for p in delivery_parts(report)])
-
-
 def send_part(session_key: str, text: str) -> tuple[str, object]:
     ok, receipt = gateway_call("chat.inject", {"sessionKey": session_key, "message": text})
     if ok and isinstance(receipt, dict) and (receipt.get("ok") is True or receipt.get("messageId")) and receipt.get("error") is None and receipt.get("ok") is not False:
@@ -746,43 +684,22 @@ def send_part(session_key: str, text: str) -> tuple[str, object]:
 
 
 def deliver_saved(run: Path, data: dict) -> bool:
-    # Serialize resend and initial dispatch; refresh persisted receipts under lock.
-    with (run / "delivery.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False
-        fresh = load_run(run)
-        result = _deliver_saved(run, fresh)
-        data.clear()
-        data.update(fresh)
-        return result
-
-
-def _deliver_saved(run: Path, data: dict) -> bool:
-    delivery = data.get("delivery")
-    if not delivery or delivery.get("status") == "legacy_unknown":
-        return False  # Historical done is not evidence of delivery or permission to duplicate.
-    if not data.get("session_key"):
-        delivery["status"] = "not_required"
-        save_run(run, data)
-        return True
-    for part in delivery.get("parts", []):
+    """把结果逐段贴回对话。没拿到明确回执的可能已经送达，不再发。"""
+    delivery = data["delivery"]
+    for part in delivery["parts"]:
         if part["status"] not in {"pending", "failed"}:
             continue
-        part["status"] = "unknown"  # Persist before dispatch: process death is ambiguous.
-        save_run(run, data)
         try:
             status, receipt = send_part(data["session_key"], part["text"])
         except Exception as exc:
             status, receipt = "unknown", str(exc)
         part.update(status=status, receipt=receipt, attempted_at=now_utc())
         save_run(run, data)
-    states = [p["status"] for p in delivery.get("parts", [])]
-    delivery["status"] = ("confirmed" if states and all(s == "confirmed" for s in states)
-                          else "unknown" if "unknown" in states else "failed" if "failed" in states else "pending")
+    states = {p["status"] for p in delivery["parts"]}
+    delivery["status"] = ("not_required" if not states else "unknown" if "unknown" in states
+                          else "failed" if "failed" in states else "confirmed")
     save_run(run, data)
-    return delivery["status"] == "confirmed"
+    return delivery["status"] in {"confirmed", "not_required"}
 
 
 def cmd_resend(a) -> None:
@@ -798,8 +715,8 @@ def cmd_resend(a) -> None:
         die("尚未生成完成；补发不会调用模型")
     deliver_saved(run, data)
     print(describe(run, data))
-    if data.get("delivery", {}).get("status", "legacy_unknown") in {"unknown", "legacy_unknown"}:
-        print("送达状态未知/历史未记录；没有可查询回执或幂等接口，未盲目重发未知片段，无法保证重复发送不会发生。结果在 reply.md。")
+    if data["delivery"]["status"] == "unknown":
+        print("有片段没拿到明确回执，可能已经送达，所以没有再发。结果在 reply.md。")
 
 
 def round_marks(data: dict, n: int) -> str:
@@ -808,12 +725,13 @@ def round_marks(data: dict, n: int) -> str:
 
 
 def run_all(run: Path) -> dict:
+    """跑完一场。中断后再运行一次就是续跑：已完成的答案不重跑。"""
     data = load_run(run)
     if data.get("status") == "done":
-        print(f"场次 {data['id']} 已经完成")
+        print(describe(run, data))
         return data
     key = data.get("session_key")
-    data["status"] = "running"
+    data.update(status="running", generation_status="running", finished_at=None, error=None)
     save_run(run, data)
     try:
         total = data["rounds"]
@@ -822,14 +740,14 @@ def run_all(run: Path) -> dict:
                 log(run, f"只剩 {len(active_seats(data, n))} 位，不再互看")
                 break
             started = time.monotonic()
-            run_round(run, data, n)
+            asked = run_round(run, data, n)
             more = n < total and len(active_seats(data, n + 1)) >= 2
             nxt = (f"开始第 {n + 1} 轮" if more
                    else "正在请各方互相表态" if data.get("stance_check", True) and len(final_rounds(data)) >= 2
                    else "正在整理结果")
-            if key:
+            if key and asked:
                 inject_message(key, f"Roundtable Lite · 第 {n}/{total} 轮完成（{round_marks(data, n)}，"
-                                    f"{round(time.monotonic() - started)} 秒），{nxt}…", attempts=1)
+                                    f"{round(time.monotonic() - started)} 秒），{nxt}…")
             if not more:
                 break
         if not final_rounds(data):
@@ -837,19 +755,21 @@ def run_all(run: Path) -> dict:
         run_stance(run, data)
         report = build_report(run, data)
         data.update(status="done", generation_status="done", finished_at=now_utc())
-        delivery = data.setdefault("delivery", {"status": "pending" if key else "not_required", "parts": []})
-        delivery["parts"] = [{"index": i, "text": text, "status": "pending"} for i, text in enumerate(delivery_parts(report))] if key else []
+        if key:
+            data["delivery"]["parts"] = [{"index": i, "text": text, "status": "pending"} for i, text in enumerate(delivery_parts(report))]
+        else:
+            (run / "summary.md").write_text(f"{report['summary']}\n\n{report['footer']}\n", encoding="utf-8")
         save_run(run, data)
-        log(run, "完成")
-        if key and not deliver_saved(run, data):
-            log(run, "结果没能贴回对话，见 reply.md")
     except Exception as exc:
-        data.update(status="failed", error=str(exc)[:300], finished_at=now_utc())
+        data.update(status="failed", generation_status="failed", error=str(exc)[:300], finished_at=now_utc())
         save_run(run, data)
         log(run, f"出错：{exc}")
         if key:
             inject_message(key, f"Roundtable Lite 没能完成：{exc}。记录在 `{RUNS.relative_to(WORKSPACE)}/{data['id']}/`。")
         raise
+    log(run, "完成")
+    if key and not deliver_saved(run, data):
+        log(run, "结果没能贴回对话，见 reply.md")
     return data
 
 
@@ -857,25 +777,18 @@ def run_all(run: Path) -> dict:
 
 def launch(run: Path) -> None:
     """用 systemd 用户单元在后台跑，独立于发起它的进程；不可用时退回到脱离会话的子进程。"""
-    data = load_run(run)
     cmd = [sys.executable, "-I", str(SCRIPT), "run", str(run)]
     if shutil.which("systemd-run"):
-        unit = f"rtl-{data['id']}"
-        data["unit"] = unit
-        save_run(run, data)  # 先写好单元名再启动，避免和后台进程同时写 run.json
         env = [f"--setenv=PATH={child_env()['PATH']}", f"--setenv=HOME={Path.home()}"]
         if os.environ.get("OPENCLAW_SHELL"):  # 保留 OpenClaw 的 exec 标记，后台进程受同样的归属规则约束
             env.append(f"--setenv=OPENCLAW_SHELL={os.environ['OPENCLAW_SHELL']}")
-        proc = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}",
+        proc = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", f"--unit=rtl-{run.name}",
                                f"--working-directory={WORKSPACE}", *env, *cmd], capture_output=True, text=True)
         if proc.returncode == 0:
             return
-        data["unit"] = None
-        save_run(run, data)
     with (run / "log.txt").open("a", encoding="utf-8") as fh:
-        child = subprocess.Popen(cmd, cwd=WORKSPACE, stdout=fh, stderr=fh, stdin=subprocess.DEVNULL,
-                                 start_new_session=True, env=child_env())
-    (run / "pid").write_text(str(child.pid), encoding="utf-8")
+        subprocess.Popen(cmd, cwd=WORKSPACE, stdout=fh, stderr=fh, stdin=subprocess.DEVNULL,
+                         start_new_session=True, env=child_env())
 
 
 def all_runs() -> list[tuple[Path, dict]]:
@@ -888,21 +801,11 @@ def all_runs() -> list[tuple[Path, dict]]:
     return out
 
 
-def is_alive(run: Path, data: dict) -> bool:
-    if data.get("unit"):
-        return subprocess.run(["systemctl", "--user", "is-active", "--quiet", data["unit"]]).returncode == 0
-    try:
-        os.kill(int(read(run / "pid")), 0)
-        return True
-    except (OSError, ValueError):
-        return False
-
-
 def describe(run: Path, data: dict) -> str:
     status = data.get("status")
     if status == "done":
-        state = data.get("delivery", {}).get("status", "legacy_unknown")
-        label = {"confirmed": "结果已确认发回对话", "not_required": "终端 ask 仅落盘，不要求发回对话", "pending": "结果已落盘，待发送", "failed": "结果已落盘，投递失败，可只补发", "unknown": "结果已落盘，尚未确认送达（未知片段不自动重发）", "legacy_unknown": "结果已落盘，历史未记录送达状态"}.get(state, "送达状态未知")
+        label = {"confirmed": "结果已确认发回对话", "not_required": "终端 ask 仅落盘，不要求发回对话", "pending": "结果已落盘，待发送", "failed": "结果已落盘，投递失败，可只补发",
+                 "unknown": "结果已落盘，尚未确认送达（未知片段不自动重发）"}.get(data.get("delivery", {}).get("status"), "结果已落盘")
         parts = data.get("delivery", {}).get("parts", [])
         if parts:
             label += f"（片段确认 {sum(p.get('status') == 'confirmed' for p in parts)}/{len(parts)}）"
@@ -913,18 +816,18 @@ def describe(run: Path, data: dict) -> str:
         return f"场次 {data['id']} 已停止。"
     closed = [n for n in range(1, data["rounds"] + 1)
               if data["state"].get(str(n)) and all("finished_at" in st for st in data["state"][str(n)].values())]
-    if not is_alive(run, data):
+    if not runner.pid(run):
         return f"场次 {data['id']} 中断了：后台进程已经退出，完成到第 {max(closed, default=0)} 轮。"
     stage = (f"第 {len(closed) + 1}/{data['rounds']} 轮" if len(closed) < data["rounds"] else "各方表态")
     return f"场次 {data['id']} 正在进行：{stage}，已用 {minutes_since(data['created_at'])} 分钟。"
 
 
 def cmd_start(a) -> None:
-    key = a.session_key.strip()
-    if not SESSION_KEY_RE.match(key):
+    key = a.session_key
+    if not SESSION_KEY_RE.fullmatch(key):
         die(f"session key 格式不对：{key}")
     busy = [d["id"] for r, d in all_runs()
-            if d.get("session_key") == key and d.get("status") in ("created", "running") and is_alive(r, d)]
+            if d.get("session_key") == key and d.get("status") in ("created", "running") and runner.pid(r)]
     if busy:  # 同一对话同时跑两场，进度会混在一起
         die(f"这个对话里已有一场讨论在进行（场次 {busy[-1]}）。等它发完结果或说“停止”后再提新问题，也可以开一个新对话来问。")
     settings = selected_settings(a, key)
@@ -949,12 +852,15 @@ def selected_settings(a, key=None):
 def cmd_ask(a) -> None:
     settings = selected_settings(a, getattr(a, "session_key", None))
     run = new_run(a.question, settings, settings["rounds"])
-    run_all(run)
+    with runner.running(run):
+        run_all(run)
     print(read(run / "reply.md"))
 
 
 def cmd_run(a) -> None:
-    run_all(Path(a.run).resolve())
+    run = Path(a.run).resolve()
+    with runner.running(run):
+        run_all(run)
 
 
 def cmd_status(a) -> None:
@@ -977,13 +883,9 @@ def cmd_cancel(a) -> None:
         print("这个对话里没有正在进行的 Roundtable Lite。")
         return
     for run, data in targets:
-        if data.get("unit"):
-            subprocess.run(["systemctl", "--user", "stop", data["unit"]], capture_output=True)
-        else:
-            try:
-                os.killpg(int(read(run / "pid")), signal.SIGTERM)
-            except (OSError, ValueError):
-                pass
+        pid = runner.pid(run)
+        if pid:
+            os.kill(pid, signal.SIGTERM)
         data = load_run(run)
         data.update(status="cancelled", finished_at=now_utc())
         save_run(run, data)

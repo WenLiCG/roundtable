@@ -26,7 +26,7 @@ description: Roundtable 多 AI 圆桌讨论，含 Lite / Plus / Pro 三种模式
 
 ## 设置优先级
 
-用户本条消息的明确指令 > 本话题输入框上方的设置（模式、席位 A–F、轮数、Pro 裁判与终稿复查）> 该模式的默认设置（`lite/settings.json`、`plus/settings.json`、`pro/team-settings.json`）> 根目录 `settings.json` 的 `default_mode`。文字只改一项时，其余沿用话题设置。参加讨论的模型 2–6 个且互不相同；文字要加人时用下一个空席位（如 `--model D=provider/model`）。进行中的场次不受之后的改动影响。
+用户本条消息的明确指令 > 本话题输入框上方的设置（模式、席位 A–F、轮数、Pro 裁判与终稿复查）> 该模式的默认设置（`lite/settings.json`、`plus/settings.json`、`pro/team-settings.json`）> 根目录 `settings.json` 的 `default_mode`。本机改过的默认设置在同目录的 `*.local.json` 里，优先于仓库自带的同名文件。文字只改一项时，其余沿用话题设置。参加讨论的模型 2–6 个且互不相同；文字要加人时用下一个空席位（如 `--model D=provider/model`）。进行中的场次不受之后的改动影响。
 
 ## 共同规则
 

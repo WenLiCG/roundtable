@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 AGENT_ID = "roundtable"
+SESSION_KEY_RE = re.compile(r"^agent:[a-z0-9][a-z0-9-]*:[A-Za-z0-9:._-]+$")
 MODES = ("lite", "plus", "pro")
 MODE_NAMES = {"lite": "Lite", "plus": "Plus", "pro": "Pro"}
 SEAT_LETTERS = "ABCDEF"
@@ -17,6 +18,23 @@ MAX_ROUNDS = 5
 MODEL_RE = r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_./:-]+"
 ROLE_LABELS = {"judge": "裁判", "review": "终稿复查"}
 SCHEMA = 2
+
+
+def read_settings(path):
+    """读默认设置，再叠加同目录的 <名字>.local.json。本机改动只写后者（不进 Git），更新代码时不会冲突。
+
+    两边都有的分组逐项合并；seats 整组替换，否则没法减少席位。
+    """
+    def merge(base, extra):
+        return {**base, **{k: merge(base[k], v) if k != "seats" and isinstance(v, dict) and isinstance(base.get(k), dict) else v
+                           for k, v in extra.items()}}
+    def load(file):
+        try:
+            return json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
+        except ValueError as exc:
+            raise ValueError(f"{file} 不是有效的 JSON：{exc}") from None
+    path = Path(path)
+    return merge(load(path), load(path.with_name(path.stem + ".local.json")))
 
 
 def validate(seats, rounds):
@@ -56,20 +74,21 @@ def validate_roles(roles):
 
 
 def selection_path(workspace, session_key, agent_id=AGENT_ID):
-    if not isinstance(session_key, str) or not session_key.startswith(f"agent:{agent_id}:") or len(session_key) > 512:
+    if (not isinstance(session_key, str) or len(session_key) > 512
+            or not session_key.startswith(f"agent:{agent_id}:") or not SESSION_KEY_RE.fullmatch(session_key)):
         raise ValueError("话题与 Roundtable 入口不匹配")
     return Path(workspace) / ".roundtable" / (hashlib.sha256(session_key.encode()).hexdigest() + ".json")
 
 
 def load_selection(workspace, agent_id, session_key):
     """读取本话题的下拉框设置；没有会话键或没有记录时返回 None，记录损坏时报错而不是静默用默认。"""
-    if not session_key:
+    if session_key is None:
         return None
     path = selection_path(workspace, session_key, agent_id)
     if not path.exists():
         return None
     value = json.loads(path.read_text(encoding="utf-8"))
-    if value.get("schema") != SCHEMA or value.get("session_key") != session_key or value.get("agent_id") != agent_id:
+    if not isinstance(value, dict) or value.get("schema") != SCHEMA or value.get("session_key") != session_key or value.get("agent_id") != agent_id:
         raise ValueError("话题设置身份或版本无效")
     if type(value.get("revision")) is not int or value["revision"] < 1:
         raise ValueError("话题设置 revision 无效")
@@ -81,9 +100,7 @@ def load_selection(workspace, agent_id, session_key):
 
 def default_mode(workspace):
     """工作区根目录 settings.json 的 default_mode；缺省为 plus。"""
-    path = Path(workspace) / "settings.json"
-    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    return validate_mode(data.get("default_mode", "plus"))
+    return validate_mode(read_settings(Path(workspace) / "settings.json").get("default_mode", "plus"))
 
 
 def resolve_mode(default, selection=None, override=None):

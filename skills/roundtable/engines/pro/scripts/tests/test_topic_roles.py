@@ -21,7 +21,7 @@ SETTINGS = {
         "max_debate_rounds": 2, "max_judge_returns": 1,
         "retrieval_limits": {"A": {"R0": 15, "debate": 8}, "B": {"R0": 15, "debate": 8},
                              "C": {"R0": 10, "debate": 6}, "helper": {"R0": 12, "debate": 6}},
-        "time_limits": {"run_deadline_minutes": None, "hang_guard_seconds": 1800},
+        "time_limits": {"hang_guard_seconds": 1800},
         "search": {"native": {"anthropic/claude-sonnet-5-5": True}, "helper_model": "anthropic/claude-sonnet-5-5"},
     },
 }

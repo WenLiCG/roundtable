@@ -1,7 +1,6 @@
 """发布：把整个 Roundtable 技能（Lite / Plus / Pro 三种模式）打包成唯一版本，写入版本与文件哈希；核对已部署文件是否与发布记录一致。"""
 import json
 import os
-import re
 import shutil
 import urllib.parse
 import uuid
@@ -9,10 +8,10 @@ import subprocess
 import sys
 import zipfile
 
-from . import common, tasks
+from . import common
 from .common import UsageError
 
-MANIFEST = ["AGENTS.md", "SOUL.md", "USER.md", "IDENTITY.md", "settings.json",
+MANIFEST = [".gitignore", "README.md", "AGENTS.md", "SOUL.md", "USER.md", "IDENTITY.md", "settings.json",
             "lite/settings.json", "plus/settings.json", "pro/team-settings.json", "skills/roundtable"]
 SKIP_PARTS = ("__pycache__", ".pytest_cache")
 RELEASE_FILE = "skills/roundtable/RELEASE.json"
@@ -65,11 +64,6 @@ def run_tests():
     return code, "\n".join(out)[-6000:]
 
 
-def has_maintenance_banner(text):
-    head = "\n".join((text or "").splitlines()[:12])
-    return bool(re.search(r"(?m)^>\s*\*\*维护中", head))
-
-
 def trash_package(path):
     """Freedesktop Trash: preserve obsolete packages and their original locations."""
     root = os.path.join(os.path.expanduser("~"), ".local", "share", "Trash")
@@ -83,16 +77,8 @@ def trash_package(path):
     shutil.move(path, os.path.join(files, name))
 
 
-def cmd_release(out_dir=None, force=False, skip_tests=False):
+def cmd_release(skip_tests=False):
     ws = common.WORKSPACE
-    active = tasks.active_runs()
-    if active and not force:
-        raise UsageError("有场次的成员还在运行，先等它们结束再发布：" + "；".join(f"{r}（{'、'.join(p)}）" for r, p in active))
-    if has_maintenance_banner(common.read(os.path.join(ws, "AGENTS.md"), "")) and not force:
-        raise UsageError("AGENTS.md 开头还有“维护中”提示：维护完成后先删掉它再发布")
-    stale = [n for n in ("check_quotes.py", "check_run.py") if os.path.exists(os.path.join(common.SCRIPTS_DIR, n))]
-    if stale:
-        raise UsageError(f"scripts/ 里还有 v9 的旧脚本 {'、'.join(stale)}：删除后再发布")
     if not skip_tests:
         code, tail = run_tests()
         if code:
@@ -104,7 +90,7 @@ def cmd_release(out_dir=None, force=False, skip_tests=False):
     record = {"name": "roundtable", "version": version, "engines": engine_versions(), "built_at": common.now_iso(),
               "source": ws, "files": hashes}
     common.write_atomic(os.path.join(ws, RELEASE_FILE), json.dumps(record, ensure_ascii=False, indent=1) + "\n")
-    out_dir = out_dir or os.path.join(ws, "exports")
+    out_dir = os.path.join(ws, "exports")
     os.makedirs(out_dir, exist_ok=True)
     name = f"{ZIP_PREFIX}v{version}-{stamp}.zip"
     out = os.path.join(out_dir, name)

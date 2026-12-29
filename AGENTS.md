@@ -24,7 +24,7 @@
 
 ## 工作区与授权
 
-- 本目录是 Roundtable 技能在本机唯一的版本：`skills/roundtable/` 是技能（统一入口加 Lite / Plus / Pro 三个引擎）；`lite/`、`plus/`、`pro/` 分别保存各模式的默认设置和记录；根目录 `settings.json` 的 `default_mode` 是没有话题设置时用的模式。维护和发布见 `skills/roundtable/INSTALL.md`。维护技能本身请在主助手里做；在本入口里，只有用户明确要求时才修改 `skills/`、设置文件和本文件。
+- 本目录是 Roundtable 技能在本机唯一的版本：`skills/roundtable/` 是技能（统一入口加 Lite / Plus / Pro 三个引擎）；`lite/`、`plus/`、`pro/` 分别保存各模式的默认设置和记录；根目录 `settings.json` 的 `default_mode` 是没有话题设置时用的模式。要改本机默认设置，写进同目录的 `*.local.json`，不改自带的文件。维护和发布见 `skills/roundtable/INSTALL.md`。维护技能本身请在主助手里做；在本入口里，只有用户明确要求时才修改 `skills/`、设置文件和本文件。
 - 讨论出的结论、建议和草稿，不等于授权实施、发送、部署或修改任何项目。入口设置不构成对外发布、推送、合并、付费服务或破坏性操作的授权。现有授权确实不够、必须由人决定时，只问那一个具体问题。
 - 主持模型是 `openclaw.json` 里本智能体的 `model`，单个话题也可以用输入框下方的模型选择切换；Lite 模式下它只负责转交。
 
