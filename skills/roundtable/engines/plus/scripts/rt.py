@@ -20,6 +20,7 @@ SCRIPT = Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT.parent))
 sys.path.insert(1, str(SCRIPT.parents[3] / "scripts"))  # skills/roundtable/scripts：共用模块
 import length_policy as length
+import materials
 from markdown_fences import demote, split_sections
 import topic_selection
 SKILL_DIR = SCRIPT.parents[1]   # skills/roundtable/engines/plus
@@ -274,30 +275,6 @@ def length_rows(run: Path, data: dict, n: int, seat: str) -> list:
     return length.measure(sections_of(path).get("完整回答", ""), constraints_of(data))
 
 
-def acceptance_basis(run: Path, data: dict, st: dict) -> dict:
-    def digest(path):
-        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-    return {"sha256": digest(run / st["out"]), "constraints": constraints_of(data),
-            "version": length.VERSION,
-            "original_hash": digest(run / st["compression_original"]) if st.get("compression_original") else None,
-            "review": st.get("compression_review")}
-
-
-def acceptance_current(run: Path, data: dict, st: dict) -> bool:
-    basis = acceptance_basis(run, data, st)
-    return bool(basis["sha256"] and st.get("sha256") == basis["sha256"]
-                and st.get("acceptance_basis") == basis)
-
-
-def require_current_acceptances(run: Path, data: dict) -> None:
-    for n, rs in data["state"].items():
-        for seat, st in rs.items():
-            if st["status"] == "accepted" and not acceptance_current(run, data, st):
-                die(f"第{n}轮 {seat} 验收依据已变化；旧摘要共识不可复用，先 check {run_rel(run)} {n} 重新验收（不重置重试额度）")
-            if st["status"] == "revalidation":
-                die(f"第{n}轮 {seat} 待重新验收；先 check/review-compression，不得复用旧共识")
-
-
 def preserve_compression_original(run: Path, data: dict, n: int, seat: str, st: dict, why: str) -> bool:
     original = st.get("compression_original")
     if not original or not (run / original).exists():
@@ -306,13 +283,10 @@ def preserve_compression_original(run: Path, data: dict, n: int, seat: str, st: 
     if path.exists():
         path.replace(path.with_name(f"{seat}.compression-rejected.md"))
     path.write_text((run / original).read_text(encoding="utf-8"), encoding="utf-8")
-    text = path.read_text(encoding="utf-8")
-    st["compression_retry_receipt"] = {k:st.get(k) for k in ("resolved","fallback","run_id")}
     st.update(st.get("compression_original_metadata", {}))
     st["answer_count"] = {"version":length.VERSION,"metric":"mixed","count":length.count_text(sections_of(path).get("完整回答", ""))}
-    st.update(status="accepted", chars=len(text), accepted_at=now_utc(), problems=[], length=length_rows(run, data, n, seat),
-              length_unmet=True, compression_failure=why, sha256=hashlib.sha256(text.encode()).hexdigest())
-    st["acceptance_basis"] = acceptance_basis(run, data, st)
+    st.update(status="accepted", accepted_at=now_utc(), problems=[], length=length_rows(run, data, n, seat),
+              length_unmet=True, compression_failure=why)
     print(f"{seat}：压缩重试未满足（{why}），保留原有实质答案并明确未达标")
     return True
 
@@ -456,7 +430,7 @@ def cmd_round(a) -> None:
             "RETRY_NOTE": retry_note,
             "FOCUS": seat_focus(seat),
             "RULES": rules,
-            "QUESTION": question.strip(),
+            "QUESTION": question.strip() + materials.appendix(run),
         }
         if n > 1:
             prev_dir = run / f"r{n - 1}"
@@ -481,7 +455,7 @@ def cmd_round(a) -> None:
             "out": f"r{n}/{seat}.md",
             "rendered_at": now_utc(),
             **{k: prev[k] for k in ("resolved", "fallback", "run_id") if k in prev},
-            **({"compression_original": str(old.relative_to(run)), "compression_retry": True,
+            **({"compression_original": str(old.relative_to(run)),
                 "compression_original_metadata": {k:prev.get(k) for k in ("resolved","fallback","run_id")}}
                if prev.get("needs_compression") and old else {}),
         }
@@ -532,10 +506,6 @@ def cmd_check(a) -> None:
     question = (run / "question.md").read_text(encoding="utf-8")
     required = R1_SECTIONS if n == 1 else REVISE_SECTIONS
     for seat, st in rs.items():
-        if st["status"] == "accepted" and not acceptance_current(run, data, st):
-            st["status"] = "revalidation"
-            st.pop("needs_compression", None)
-            st.pop("length_unmet", None)
         if st["status"] in ("accepted", "failed"):
             print(f"{seat}：{'通过' if st['status'] == 'accepted' else '未完成（已登记）'}")
             continue
@@ -577,13 +547,10 @@ def cmd_check(a) -> None:
             old_sections, new_sections = sections_of(original), sections_of(path)
             protected_changed = [h for h in ("结论", "关键依据", "不确定与前提")
                                  if re.sub(r"\s+", "", length.visible_text(old_sections.get(h, ""))) != re.sub(r"\s+", "", length.visible_text(new_sections.get(h, "")))]
-            st["protected_sections_changed"] = protected_changed
             st["substantive_change"] = review["changed"] or bool(protected_changed)
             st["unreviewed_final_edit"] = st["substantive_change"] and n == data["rounds"]
-        st.update(status="accepted", accepted_at=now_utc(), chars=len(text),
-                  sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(), problems=[])
-        st["acceptance_basis"] = acceptance_basis(run, data, st)
-        names = vendor_mentions(text, question)
+        st.update(status="accepted", accepted_at=now_utc(), problems=[])
+        names = vendor_mentions(text, question + materials.appendix(run))
         note = f"（警告：正文提到 {'、'.join(names)}，可能暴露身份；不阻塞）" if names else ""
         print(f"{seat}：通过{note}" + ("（篇幅未达标，保留实质答案）" if st.get("length_unmet") else ""))
     save_run(run, data)
@@ -640,16 +607,9 @@ def digest_skeleton(count: int) -> str:
     )
 
 
-def final_basis(run: Path, data: dict) -> str:
-    material = {s: {"round":n, "sha256":hashlib.sha256((run/f"r{n}"/f"{s}.md").read_bytes()).hexdigest()}
-                for s,n in latest_answers(data).items()}
-    return hashlib.sha256(json.dumps(material,sort_keys=True).encode()).hexdigest()
-
-
 def cmd_digest(a) -> None:
     run = run_path(a.run)
     data = load_run(run)
-    require_current_acceptances(run, data)
     latest = latest_answers(data)
     if not latest:
         die("还没有任何通过验收的答案")
@@ -690,13 +650,8 @@ def cmd_digest(a) -> None:
     lines += [f"- {x}" for x in incidents(data)] or ["- 无"]
     (run / "digest-input.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     digest = run / "digest.md"
-    basis = final_basis(run, data)
-    if digest.exists() and data.get("digest_basis") and data["digest_basis"] != basis:
-        digest.replace(run / "digest.previous.md")
     if not digest.exists():
         digest.write_text(digest_skeleton(len(latest)), encoding="utf-8")
-    data["digest_basis"] = basis
-    save_run(run, data)
     print(f"整理材料：{run / 'digest-input.md'}")
     print(f"请填写：{digest}（把所有「（待填」占位换成内容），然后运行 finish {run_rel(run)}")
 
@@ -704,7 +659,6 @@ def cmd_digest(a) -> None:
 def cmd_finish(a) -> None:
     run = run_path(a.run)
     data = load_run(run)
-    require_current_acceptances(run, data)
     digest_path = run / "digest.md"
     if not digest_path.exists():
         die("还没有 digest.md，先运行 digest")
@@ -716,8 +670,6 @@ def cmd_finish(a) -> None:
         die(f"digest.md 缺少这些小节：{missing}")
     if any(not closed(rs) for rs in data["state"].values()):
         die("仍有待验收任务；先 check/failed，不得用旧稿共识掩盖待验收压缩稿")
-    if data.get("digest_basis") and data["digest_basis"] != final_basis(run, data):
-        die("终稿已变化，旧摘要共识不可复用；重新 digest 并核对当前稿")
     latest = latest_answers(data)
     question = (run / "question.md").read_text(encoding="utf-8").strip()
     done = done_rounds(data)
@@ -749,10 +701,8 @@ def cmd_finish(a) -> None:
     if getattr(a, "summary_only", False):
         reply_text = "\n".join(reply[:1] + ["", digest, "", f"{'三份' if len(latest) == 3 else f'{len(latest)} 份'}全文见附件 final.md。"] + (["", "运行情况：" + "；".join(notes)] if notes else [])) + "\n"
     checks = length.measure(digest, constraints_of(data), "digest") + length.measure(reply_text, constraints_of(data), "final_reply")
-    data["delivery_length"] = checks
     failed = [r for r in checks if r["kind"] == "hard" and not r["met"]]
     if failed:
-        save_run(run, data)
         die("摘要/最终整条回复未满足硬上限：" + json.dumps(failed, ensure_ascii=False) + "；主持缩短摘要，必要时 finish --summary-only（全文附件），不重派作者")
     (run / "reply.md").write_text(reply_text, encoding="utf-8")
     data["finished_at"] = now_utc()

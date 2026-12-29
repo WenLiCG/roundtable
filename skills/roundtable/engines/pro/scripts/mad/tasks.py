@@ -144,7 +144,7 @@ def accepted_evidence_ids(run_dir, run, seat, before_round):
     ids = set()
     for n in range(before_round):
         path = os.path.join(run_dir, f"r{n}", f"{seat}.evidence.jsonl")
-        for line in (common.read(path, "") or "").splitlines():
+        for line in (common.read(path, "") or "").split("\n"):
             try:
                 ids.add(json.loads(line)["id"])
             except (ValueError, KeyError, TypeError):
@@ -187,7 +187,7 @@ def prev_claim_max(run_dir, seat, before_round):
 def validate_evidence(text, prefix, seen=()):
     """返回 (编号列表, 错误列表)。"""
     ids, errors = [], []
-    for ln, line in enumerate((text or "").splitlines(), 1):
+    for ln, line in enumerate((text or "").split("\n"), 1):  # 不用 splitlines：摘录里的 U+2028 会把一条切成两行
         if not line.strip():
             continue
         try:
@@ -220,44 +220,33 @@ def validate_evidence(text, prefix, seen=()):
     return ids, errors
 
 
+def deliverable_files(run_dir):
+    """deliverable/ 里要复查的文件，包括子目录。点开头的（.env、.git）和依赖、缓存目录不是成品。"""
+    files = []
+    for root, dirs, names in os.walk(os.path.join(run_dir, "deliverable")):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "venv", "__pycache__")]
+        files += [os.path.join(root, n) for n in names if not n.startswith(".")]
+    return sorted(files)
+
+
 def deliverable_fingerprint(run_dir):
-    ddir = os.path.join(run_dir, "deliverable")
-    parts = [common.fingerprint_dir(ddir) if os.path.isdir(ddir) else "-",
+    parts = [common.fingerprint_dir(os.path.join(run_dir, "deliverable"), deliverable_files(run_dir)),
              common.sha256_or_none(os.path.join(run_dir, "merge-notes.md")) or "-"]
     return common.sha256_bytes("|".join(parts).encode())
 
 
 # ---------- init ----------
 
-def _require_unfinished(run_dir, run):
-    if (run.get("finished_at") or run.get("status") in ("done", "failed")
-            or os.path.isfile(os.path.join(run_dir, "final.md"))):
-        raise UsageError("场次已经结束")
-
-
-def _init_base(run_dir, force):
-    if not os.path.lexists(os.path.join(run_dir, "run.json")):
-        _require_unfinished(run_dir, {})  # 没有 run.json 的旧场次也可能已有 final.md
-        return None
-    if not force:
-        raise UsageError(f"{run_dir} 已有 run.json；续跑请直接用其他命令")
-    current = common.load_run(run_dir)
-    common.require_active(current)
-    if current.get("mapping_revealed"):
-        raise UsageError("匿名映射已公开，不能重新初始化场次")
-    _require_unfinished(run_dir, current)
-    return current
-
-
 def cmd_init(run_dir, qtype, deliverable, seats=None, force=False, max_rounds=None, models=None, session_key=None, rounds=None,
-             judge=None, review=None):
+             judge=None, review=None, helper=None, native=None, host=None):
     import topic_selection
     run_dir, run_id = common.run_paths(run_dir)
     if qtype not in QTYPES:
         raise UsageError(f"--type 只能是 {'/'.join(QTYPES)}")
     if max_rounds is not None and max_rounds < 0:
         raise UsageError("--max-rounds 不能小于 0")
-    previous = _init_base(run_dir, force)
+    if os.path.exists(os.path.join(run_dir, "run.json")) and not force:
+        raise UsageError(f"{run_dir} 已有 run.json；续跑请直接用其他命令")
     s = common.settings()
     d = s["discussion"]
     if rounds is not None and max_rounds is not None:
@@ -274,15 +263,22 @@ def cmd_init(run_dir, qtype, deliverable, seats=None, force=False, max_rounds=No
     fixed = max_rounds is None and (rounds is not None or selection is not None)
     if fixed:
         max_rounds = total - 1
-    helper = d["search"].get("helper_model")
-    native = d["search"].get("native", {})
+    helper = helper or d["search"].get("helper_model")
+    finder = {m: m if host else helper for m in models.values()}  # 由脚本派发时，各席用自己的型号找来源
+    host = host or s.get("lead_model")
+    if native is None:
+        native = d["search"].get("native", {})
+    elif set(native) - set(models):
+        raise UsageError(f"--native 里有不参加的席位：{'、'.join(sorted(set(native) - set(models)))}")
+    else:
+        native = {m: k in native for k, m in models.items()}
     limits = d["retrieval_limits"]
     run = {
         "schema": 2, "skill_version": common.SKILL_VERSION, "run_id": run_id, "created_at": common.now_iso(),
         "type": qtype, "deliverable": deliverable,
         "session_key": session_key, "topic_selection": selection,
         "problem": {"version": 1, "path": "problem.md"},
-        "settings": {"host": s.get("lead_model"), "seats": models, "judge": roles["judge"],
+        "settings": {"host": host, "seats": models, "judge": roles["judge"],
                      "review": roles["review"], "helper": helper,
                      "hang_guard_seconds": d["time_limits"].get("hang_guard_seconds", 1800),
                      "max_debate_rounds": d.get("max_debate_rounds", 2) if max_rounds is None else max_rounds,
@@ -296,10 +292,10 @@ def cmd_init(run_dir, qtype, deliverable, seats=None, force=False, max_rounds=No
     vendors = {k: common.vendor(m) for k, m in models.items()}
     judge_v = common.vendor(roles["judge"])
     same = [k for k, v in vendors.items() if v == judge_v]
-    search_desc = [f"{k} {'原生搜索' if native.get(m) else f'不能搜索，需要检索员资料包（{helper}）'}" for k, m in models.items()]
+    search_desc = [f"{k} {'原生搜索' if native.get(m) else f'不能自行检索，需要检索员资料包（{finder[m]}）'}" for k, m in models.items()]
     config = "\n".join([
         f"- 技能版本：v{common.SKILL_VERSION}；问题类型：{qtype}；产出型：{'是' if deliverable else '否'}",
-        f"- 主持：{s.get('lead_model')}（以实际会话模型为准）",
+        f"- 主持：{host}（以实际会话模型为准）",
         "- 席位：" + "；".join(f"{k} {m}" for k, m in models.items()),
         f"- 裁判（一位）：{roles['judge']}；终稿复查：{roles['review']}；检索员：{helper}",
         (f"- 固定讨论总轮数：{total}（含 R0；裁判与复查不计）\n" if fixed else "")
@@ -310,23 +306,16 @@ def cmd_init(run_dir, qtype, deliverable, seats=None, force=False, max_rounds=No
         "- 独立性·职责：" + " / ".join(f"{seat} {SEAT_ROLES[seat]}" for seat in models),
         f"- 独立性·裁判：{judge_v}" + (f"，与席位 {'、'.join(same)} 同厂商（判定表第 6 节）" if same else "，与各席都不同厂商"),
     ])
-    os.makedirs(run_dir, exist_ok=True)
-    with common.run_lock(run_dir):
-        # 准备配置期间可能公开映射、取消或发布终稿；写模板和审计日志前在同一把锁内复核。
-        if _init_base(run_dir, force) != previous:
-            raise UsageError("场次已变化，未重新初始化")
-        run["revision"] = (previous or {}).get("revision", 0)  # --force 也不能复用旧版号
-        os.makedirs(os.path.join(run_dir, "tasks"), exist_ok=True)
-        os.makedirs(os.path.join(run_dir, "verify"), exist_ok=True)
-        pp = os.path.join(run_dir, "problem.md")
-        if not os.path.exists(pp):
-            common.write_atomic(pp, PROBLEM_TEMPLATE.format(run_id=run_id, qtype=qtype,
-                                                            deliverable="是" if deliverable else "否", hang=hang))
-        lp = os.path.join(run_dir, "ledger.md")
-        if not os.path.exists(lp):
-            common.write_atomic(lp, LEDGER_TEMPLATE.format(run_id=run_id))
-        common.write_atomic(os.path.join(run_dir, "log.md"), common.LOG_TEMPLATE.format(run_id=run_id, config=config))
-        common.save_locked(run_dir, run)
+    os.makedirs(os.path.join(run_dir, "tasks"), exist_ok=True)
+    os.makedirs(os.path.join(run_dir, "verify"), exist_ok=True)
+    pp = os.path.join(run_dir, "problem.md")
+    if not os.path.exists(pp):
+        common.write_atomic(pp, PROBLEM_TEMPLATE.format(run_id=run_id, qtype=qtype, deliverable="是" if deliverable else "否", hang=hang))
+    lp = os.path.join(run_dir, "ledger.md")
+    if not os.path.exists(lp):
+        common.write_atomic(lp, LEDGER_TEMPLATE.format(run_id=run_id))
+    common.write_atomic(os.path.join(run_dir, "log.md"), common.LOG_TEMPLATE.format(run_id=run_id, config=config))
+    common.save_run(run_dir, run)
     return f"已初始化 {run_id}：先填写 problem.md，然后记录 P0：debate.py stage {run_dir} P0 完成"
 
 
@@ -391,7 +380,7 @@ def _spec(run_dir, run, task_id, opts):
             if not direction:
                 raise UsageError("辩论轮或核验的检索员要用 --set DIRECTION=… 写明检索方向（各席未决问题里的查询词）")
         role = f"检索员-{tag if len(tag) == 1 else tag.lower()}"
-        spec.update(kind="helper", model=s["helper"], limit=lim, role=role, stage="检索", templates=["helper.md"])
+        spec.update(kind="helper", model=opts.get("MODEL") or s["helper"], limit=lim, role=role, stage="检索", templates=["helper.md"])
         spec["outputs"] = [{"rel": rel, "end": common.end_marker(rid, role, "检索"), "sections": []}]
         spec["vars"] = {"FOR_DESC": for_desc, "DIRECTION": direction}
         spec["role_desc"] = f"检索员（为{for_desc}找候选来源）"
@@ -412,7 +401,7 @@ def _spec(run_dir, run, task_id, opts):
         has_pack = os.path.exists(absp(pack))
         helper = run["tasks"].get(f"HELPER-{seat}")
         if n == 0 and not native and helper and helper["attempts"][-1]["status"] in PENDING:
-            raise UsageError(f"席位 {seat} 不能搜索，它的检索员 HELPER-{seat} 还没结束：等资料包验收后再派 R0-{seat}")
+            raise UsageError(f"席位 {seat} 不能自行检索，它的检索员 HELPER-{seat} 还没结束：等资料包验收后再派 R0-{seat}")
         if not retrieval_required(run):
             search = "本机冻结材料独立阅读；不做外部检索"
         elif native:
@@ -525,10 +514,8 @@ def _spec(run_dir, run, task_id, opts):
     else:
         if not deliverable:
             raise UsageError("REVIEW 只用于产出型问题")
-        ddir = absp("deliverable")
-        files = sorted(os.path.join(ddir, f) for f in os.listdir(ddir)) if os.path.isdir(ddir) else []
-        files = [f for f in files if os.path.isfile(f) and os.path.getsize(f) > 0]
-        if not files:
+        files = deliverable_files(run_dir)
+        if not any(os.path.getsize(f) for f in files):
             raise UsageError("deliverable/ 里还没有交付物")
         if not os.path.exists(absp("merge-notes.md")):
             raise UsageError("缺少 merge-notes.md（合并说明，逐条对应裁判清单）")
@@ -592,49 +579,21 @@ def _gate(run, task_id, task, retry, force, host, judge_return, redo):
     return 1, {}
 
 
-def _require_not_cancelled(label, attempt):
-    if attempt.get("failure") == "cancelled":
-        raise UsageError(f"{label} 已取消，不能直接验收、重试或改派；登记有误时先用 failed 更正")
-
-
 def cmd_task(run_dir, task_id, opts, retry=False, force=False, host=False, judge_return=False, redo=False, reason=""):
     run_dir, _ = common.run_paths(run_dir)
     run = common.load_run(run_dir)
-    common.require_active(run)
     if (host or judge_return) and task_id != "JUDGE":
         raise UsageError("--host 和 --return 只用于 JUDGE")
     if redo and not reason:
         raise UsageError("--redo 要用 --reason 写明为什么替换已验收的结果")
+    _drop_rendered(run, run_dir, re.escape(task_id))
     task = run["tasks"].setdefault(task_id, {"kind": None, "seat": None, "round": None, "attempts": []})
     attempts = task["attempts"]
-    if attempts and attempts[-1]["status"] == "rendered":  # 只渲染、没派发的尝试直接作废重渲
-        dropped = attempts.pop()
-        if dropped.get("return") and not any(x["gen"] == dropped["gen"] for x in attempts):
-            run["returns_used"] = max(0, run["returns_used"] - 1)  # 那次退回没派出去，不计数
-        try:
-            os.remove(os.path.join(run_dir, dropped["task_file"]))
-        except OSError:
-            pass
-    if attempts and not force:
-        _require_not_cancelled(task_id, attempts[-1])
-    if task_id == "JUDGE" and opts.get("NEW_MATERIALS") == "1":
-        if accepted_attempt(task):
-            raise UsageError("已有验收裁决，替换必须用 --redo 或 --return，不可用 NEW_MATERIALS")
-        if not attempts:
-            raise UsageError("NEW_MATERIALS 只用于未完成代的材料变更")
-        if judge_return or redo or host:
-            raise UsageError("NEW_MATERIALS 不能与 --return/--redo/--host 合用")
-        if attempts[-1]["status"] in PENDING:
-            raise UsageError("旧裁判任务仍未结束，先登记故障")
-        if attempts[-1].get("judge_fp") == (run.get("judge_input") or {}).get("fingerprint"):
-            raise UsageError("材料未变化，使用 --retry")
-        gen, flags = attempts[-1]["gen"] + 1, {"redo": True}
-    else:
-        gen, flags = _gate(run, task_id, task, retry, force, host, judge_return, redo)
+    changed = task_id == "JUDGE" and attempts and attempts[-1]["judge_fp"] != (run.get("judge_input") or {}).get("fingerprint")
+    gen, flags = _gate(run, task_id, task, retry, force or changed and retry, host, judge_return, redo)
+    if changed and gen == attempts[-1]["gen"]:
+        gen, flags, reason = gen + 1, {"redo": True}, "裁判材料已更新"  # 从头裁决，不接着上次的残稿写
     spec = _spec(run_dir, run, task_id, opts)
-    if task_id == "JUDGE" and attempts and gen == attempts[-1]["gen"]:
-        if attempts[-1].get("judge_fp") != spec.get("judge_fp"):
-            raise UsageError("同代续写必须使用相同材料指纹；未完成代材料已变更，请 --set NEW_MATERIALS=1 新代重审")
     n = (attempts[-1]["n"] + 1) if attempts else 1
     if judge_return:
         run["returns_used"] += 1
@@ -689,8 +648,6 @@ def cmd_task(run_dir, task_id, opts, retry=False, force=False, host=False, judge
     attempt = {"n": n, "gen": gen, "status": "rendered", "task_file": task_rel,
                "task_sha256": common.sha256_file(os.path.join(run_dir, task_rel)), "rendered_at": common.now_iso(),
                "requested": spec["model"], "files": files, "outputs": spec["outputs"],
-               "template_sha256": common.sha256_bytes("".join(
-                   common.read(os.path.join(common.TEMPLATE_DIR, t), "") for t in spec["templates"]).encode()),
                "inputs": inputs, "host": bool(host), "return": bool(flags.get("return")), "redo": bool(flags.get("redo"))}
     if spec.get("judge_fp"):
         attempt["judge_fp"] = spec["judge_fp"]
@@ -714,16 +671,11 @@ def cmd_task(run_dir, task_id, opts, retry=False, force=False, host=False, judge
             + json.dumps(params, ensure_ascii=False))
 
 
-def _attempt(run, task_id, n=None):
+def _attempt(run, task_id):
     task = run["tasks"].get(task_id)
     if not task or not task["attempts"]:
         raise UsageError(f"{task_id} 还没有渲染任务（先运行 debate.py task）")
-    if n is None:
-        return task, task["attempts"][-1]
-    for a in task["attempts"]:
-        if a["n"] == n:
-            return task, a
-    raise UsageError(f"{task_id} 没有第 {n} 次尝试")
+    return task, task["attempts"][-1]
 
 
 def verify_inputs(run_dir, a, at_dispatch=False):
@@ -750,17 +702,16 @@ def verify_inputs(run_dir, a, at_dispatch=False):
     return problems
 
 
-def cmd_dispatched(run_dir, task_id, resolved, child_run_id, requested=None):
+def cmd_dispatched(run_dir, task_id, resolved, child_run_id):
     run_dir, _ = common.run_paths(run_dir)
     run = common.load_run(run_dir)
-    common.require_active(run)
     task, a = _attempt(run, task_id)
     if a["status"] not in ("rendered", "dispatched"):
         raise UsageError(f"{task_id} 第 {a['n']} 次已经是 {a['status']}")
     problems = verify_inputs(run_dir, a, at_dispatch=True)
     if problems:
         raise UsageError("不能登记派发：" + "；".join(problems) + "。重新运行 debate.py task 渲染后再派发")
-    a.update(requested=requested or a.get("requested"), resolved=resolved, child_run_id=child_run_id,
+    a.update(resolved=resolved, child_run_id=child_run_id,
              dispatched_at=common.now_iso(), status="dispatched")
     common.save_run(run_dir, run)
     line = (f"- [派发] {_role_label(task_id)} 第{a['n']}次 | 请求 {a['requested']} | 回执 {resolved} | runId {child_run_id}"
@@ -770,32 +721,23 @@ def cmd_dispatched(run_dir, task_id, resolved, child_run_id, requested=None):
     return "已记录派发" + warn
 
 
-def check_attempt_files(run_dir, run, task_id, a, snapshots=None):
-    """返回 (类别, 问题列表, 提示列表)；可把本次检查的原始字节留在 snapshots 供发布。"""
+def check_attempt_files(run_dir, run, task_id, a):
+    """返回 (类别, 问题列表, 提示列表)；类别为 ok / incomplete / invalid。"""
     from . import judge as judge_mod
     problems, warnings, incomplete = [], [], False
     m = TASK_RE.match(task_id)
     hints = common.hint_lines(common.read(os.path.join(run_dir, a["task_file"]), ""))
     seat_round = (m.group("seat"), int(m.group("round"))) if m and m.group("seat") else None
     for o in a["outputs"]:
-        src = a["files"][o["rel"]]
-        try:
-            with open(os.path.join(run_dir, src), "rb") as f:
-                raw = f.read()
-            text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        except FileNotFoundError:
-            if not o.get("evidence_prefix"):
-                problems.append(f"{src} 没有写出")
-                incomplete = True
-                continue
-            warnings.append(f"{src} 没有写出，按“无新证据”处理")
-            raw = b""
-            text = ""
-        except (OSError, UnicodeDecodeError):
-            problems.append(f"{src} 无法读取或不是 UTF-8 文本")
+        path = os.path.join(run_dir, a["files"][o["rel"]])
+        if o.get("evidence_prefix") and not os.path.exists(path):
+            common.write_atomic(path, "")
+            warnings.append(f"{a['files'][o['rel']]} 没有写出，按“无新证据”处理")
+        text = common.read(path)
+        if text is None:
+            problems.append(f"{a['files'][o['rel']]} 没有写出，或不是 UTF-8 文本")
+            incomplete = True
             continue
-        if snapshots is not None:
-            snapshots[o["rel"]] = raw
         if o["end"]:
             last = common.last_nonempty(text)
             if common.marker_norm(last) != common.marker_norm(o["end"]):
@@ -847,39 +789,24 @@ def review_conclusion(text):
     return None
 
 
-def cmd_accept(run_dir, task_id, n=None):
+def cmd_accept(run_dir, task_id):
     run_dir, _ = common.run_paths(run_dir)
     run = common.load_run(run_dir)
-    common.require_active(run)
-    _, a = _attempt(run, task_id, n)
+    task, a = _attempt(run, task_id)
     label = f"{task_id} 第{a['n']}次"
-    _require_not_cancelled(label, a)
     if a["status"] == "accepted":
         if task_id == "JUDGE" and verify_inputs(run_dir, a, at_dispatch=True):
             raise UsageError("已验收裁判输入已变化，必须新代重审")
         return 0, f"{label} 已经通过验收"
     if a["status"] == "rendered" and not a.get("host"):
         raise UsageError(f"{label} 还没登记派发（先运行 dispatched）")
-    snapshots = {}
-    result = check_attempt_files(run_dir, run, task_id, a, snapshots)
-    # 文件检查在锁外；发布正式稿和登记结果与取消共用一把锁。
-    with common.run_lock(run_dir):
-        latest = common.load_run(run_dir)
-        common.require_active(latest)
-        if latest != run:
-            raise UsageError(f"{label} 验收期间场次已变化，请核对后重新验收")
-        return _commit_accept_locked(run_dir, latest, task_id, a["n"], label, result, snapshots)
-
-
-def _commit_accept_locked(run_dir, run, task_id, n, label, result, snapshots):
-    task, a = _attempt(run, task_id, n)
-    kind, problems, warnings = result
+    kind, problems, warnings = check_attempt_files(run_dir, run, task_id, a)
     if kind != "ok":
         a["status"] = kind
         a["problems"] = problems
         if kind == "incomplete":
             a["failure"] = "interrupted"
-        common.save_locked(run_dir, run)
+        common.save_run(run_dir, run)
         common.append_event(run_dir, f"- [验收] {label} | 未通过（{'未写完' if kind == 'incomplete' else '格式不合格'}）| "
                                      + "；".join(problems[:3]))
         same_gen = [x for x in task["attempts"] if x["gen"] == a["gen"]]
@@ -889,17 +816,19 @@ def _commit_accept_locked(run_dir, run, task_id, n, label, result, snapshots):
     current = accepted_attempt(task)
     if current and current["gen"] >= a["gen"]:
         a["status"] = "late"
-        common.save_locked(run_dir, run)
+        common.save_run(run_dir, run)
         common.append_event(run_dir, f"- [验收] {label} | 迟到，已有通过的第{current['n']}次，未替换")
         return 0, "迟到的结果：已有同代或更新的通过稿，不替换（文件保留）"
     hashes = {}
-    for rel, raw in snapshots.items():
-        common.write_atomic(os.path.join(run_dir, rel), raw)
-        hashes[rel] = common.sha256_bytes(raw)
+    for o in a["outputs"]:
+        dst = os.path.join(run_dir, o["rel"])
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(os.path.join(run_dir, a["files"][o["rel"]]), dst)
+        hashes[o["rel"]] = common.sha256_file(dst)
     if current:
         current["status"] = "superseded"
     a.update(status="accepted", accepted_at=common.now_iso(), hashes=hashes, problems=[], warnings=warnings)
-    common.save_locked(run_dir, run)
+    common.save_run(run_dir, run)
     common.append_event(run_dir, f"- [验收] {label} | 通过 | " + " ".join(hashes)
                         + (f"（替换第{current['n']}次）" if current else "") + (f" | 提示：{'；'.join(warnings)}" if warnings else ""))
     return 0, "通过验收：" + " ".join(hashes) + ("\n提示：" + "；".join(warnings) if warnings else "")
@@ -955,10 +884,13 @@ def _lite_ledger(ledger, disputes):
 
 
 def _drop_rendered(run, run_dir, pattern):
+    """只渲染、没派发的尝试作废。"""
     for tid, t in list(run["tasks"].items()):
         if re.fullmatch(pattern, tid):
             while t["attempts"] and t["attempts"][-1]["status"] == "rendered":
                 dropped = t["attempts"].pop()
+                if dropped.get("return") and not any(x["gen"] == dropped["gen"] for x in t["attempts"]):
+                    run["returns_used"] -= 1  # 那次退回没派出去，不计数
                 try:
                     os.remove(os.path.join(run_dir, dropped["task_file"]))
                 except OSError:
@@ -967,10 +899,15 @@ def _drop_rendered(run, run_dir, pattern):
                 del run["tasks"][tid]
 
 
-def cmd_freeze(run_dir, n, disputes_file=None, lite=(), pack=False, force=False, cancel=False):
+def drop_unsent(run_dir, task_id):
+    run = common.load_run(run_dir)
+    _drop_rendered(run, run_dir, re.escape(task_id))
+    common.save_run(run_dir, run)
+
+
+def cmd_freeze(run_dir, n, lite=(), pack=False, cancel=False):
     run_dir, _ = common.run_paths(run_dir)
     run = common.load_run(run_dir)
-    common.require_active(run)
     if n < 1:
         raise UsageError("只有辩论轮（n ≥ 1）需要冻结输入")
     started = [a for tid, t in run["tasks"].items() if tid.startswith(f"R{n}-") for a in t["attempts"]
@@ -994,13 +931,13 @@ def cmd_freeze(run_dir, n, disputes_file=None, lite=(), pack=False, force=False,
         return f"已撤销第 {n} 轮"
     if n > run["settings"]["max_debate_rounds"]:
         raise UsageError(f"已到最多 {run['settings']['max_debate_rounds']} 轮")
-    if started and not force:
+    if started:
         raise UsageError(f"第 {n} 轮已经派发，冻结输入不能再改")
     prev = n - 1
     seats = [s for s in run["settings"]["seats"] if _accepted(run["tasks"].get(f"R{prev}-{s}"))]
     if len(seats) < 2:
         raise UsageError(f"第 {prev} 轮通过验收的席位不足两席")
-    disputes_file = disputes_file or os.path.join(run_dir, f"disputes-r{n}.md")
+    disputes_file = os.path.join(run_dir, f"disputes-r{n}.md")
     disputes = common.read(disputes_file)
     if not disputes or not disputes.strip():
         raise UsageError(f"争议清单 {disputes_file} 不存在或为空")
@@ -1120,36 +1057,14 @@ def run_dirs(root=None):
     return sorted(os.path.join(root, d) for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))
 
 
-def active_runs(root=None):
-    out = []
-    for d in run_dirs(root):
-        run = common.load_run(d, required=False)
-        if not run:
-            continue
-        pending = [f"{tid} 第{a['n']}次" for tid, a in pending_tasks(run, statuses=("dispatched",))]
-        if pending:
-            out.append((run["run_id"], pending))
-    return out
-
-
 def cmd_cancel(run_dir, reason="用户取消"):
+    """放弃整场：之后的命令都会拒绝。已有文件保留。"""
     run_dir, _ = common.run_paths(run_dir)
-    if not os.path.isdir(run_dir):
-        raise UsageError(f"{run_dir} 不是场次目录")
-    with common.run_lock(run_dir):
-        run = common.load_run(run_dir)
-        if run.get("status") == "cancelled":
-            return "场次已取消"
-        _require_unfinished(run_dir, run)
-        stamp = common.now_iso()
-        pending = pending_tasks(run)
-        for _, attempt in pending:
-            attempt.update(status="failed", failure="cancelled", reason=reason, failed_at=stamp,
-                           previous_status=attempt["status"])
-        run.update(status="cancelled", finished_at=stamp, cancel_reason=reason)
-        common.save_locked(run_dir, run)
-    common.append_event(run_dir, f"- [取消] {stamp} | {reason}")
-    return "场次已取消；在途成员需由宿主另行停止并核对回执，不自动重试"
+    run = common.load_run(run_dir)
+    run.update(status="cancelled", finished_at=common.now_iso(), cancel_reason=reason)
+    common.save_run(run_dir, run)
+    common.append_event(run_dir, f"- [取消] {common.now_human()} | {reason}")
+    return "场次已取消。还在跑的成员要另外停止"
 
 
 def _run_detail(run_dir):
@@ -1174,10 +1089,7 @@ def cmd_status(root=None):
         return _run_detail(root)
     lines = []
     for d in run_dirs(root):
-        run = common.load_run(d, required=False)
-        if not run:
-            lines.append(f"- {os.path.basename(d)}：旧格式场次（没有 run.json）")
-            continue
+        run = common.load_run(d)
         pending = [f"{tid}#{a['n']}" for tid, a in pending_tasks(run)]
         if run.get("status") == "cancelled":
             lines.append(f"- {run['run_id']}：已取消")

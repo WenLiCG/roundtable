@@ -18,7 +18,7 @@ SETTINGS = {
         "judge": "anthropic/claude-opus-5-5", "review_model": "deepseek/deepseek-v4-pro",
         "max_debate_rounds": 2, "max_judge_returns": 1,
         "retrieval_limits": copy.deepcopy(common.DEFAULT_SETTINGS["discussion"]["retrieval_limits"]),
-        "time_limits": {"run_deadline_minutes": None, "hang_guard_seconds": 1800},
+        "time_limits": {"hang_guard_seconds": 1800},
         "search": {"native": {"anthropic/claude-sonnet-5-5": True}, "helper_model": "anthropic/claude-sonnet-5-5"},
     },
 }

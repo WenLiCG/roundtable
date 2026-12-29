@@ -1,11 +1,18 @@
 """Gemini（及套餐内的其他型号）：Antigravity CLI，走 Google 登录。
 
-命令行版只有搜索工具，不能打开网页（1.6.1 实测），所以这一席引用的网页通常会标「未核实」。
+命令行版只有搜索工具，不能打开网页（1.6.1 实测）。Lite 和 Plus 里，这一席引用的网页通常会标「未核实」；Pro 由脚本取回原文附给它。
 """
+import http.client
 import json
+import re
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import SeatError, events, quick, tail
+
+OPENS_PAGES = False
 
 # 自定义 agent 的 tools 是白名单，模型只看得到搜索；下面的 deny 是第二道。
 AGENT = """---
@@ -20,6 +27,34 @@ subagent: false
 """
 SETTINGS = {"useG1Credits": False, "enableTerminalSandbox": True, "permissions": {  # useG1Credits：不用套餐外的付费点数
     "deny": ["command(*)", "read_file(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]}}
+
+# 搜索工具给的是 Google 的跳转链接：过一阵就失效，还会让其他席位认出这是 Gemini。
+JUMP = re.compile(r"https://vertexaisearch\.cloud\.google\.com/grounding-api-redirect/[\w=-]+", re.ASCII)  # 后面紧跟的汉字不算
+
+
+class _Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None  # 只要目标地址，不去打开它
+
+
+def _target(link):
+    try:
+        urllib.request.build_opener(_Stay).open(link, timeout=15).close()
+    except urllib.error.HTTPError as reply:
+        reply.close()
+        where = reply.headers.get("Location") or ""
+        return where if re.fullmatch(r"https?://\S+", where) else link
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    return link
+
+
+def real_links(text):
+    """把跳转链接换成真实网址；换不了的保留原样。"""
+    links = list(dict.fromkeys(JUMP.findall(text)))
+    with ThreadPoolExecutor(8) as pool:
+        real = dict(zip(links, pool.map(_target, links)))
+    return JUMP.sub(lambda m: real[m[0]], text)
 
 
 def call(model, prompt, run):
@@ -38,7 +73,7 @@ def call(model, prompt, run):
             result = event["result"]
     if proc.returncode or result.get("status") != "SUCCESS":
         raise SeatError(result.get("error") or tail(proc))
-    return result.get("response"), result.get("model") or actual
+    return real_links(result.get("response") or ""), result.get("model") or actual
 
 
 def models():

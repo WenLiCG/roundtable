@@ -5,23 +5,24 @@
   route --session-key KEY [--mode lite|plus|pro]  本话题的模式、阵容和下一步要读的流程文件（JSON）
   status [--session-key KEY]                    三种模式的场次，最近的在前
   test                                          共用模块和三种模式的全部测试
-  update [--branch 分支] [--force]              拉取新版本，测试通过才切换（要求工作区是 git 克隆）
+  update [--branch 分支]                        拉取新版本，测试通过才切换（要求工作区是 git 克隆）
   release [--force] [--skip-tests]              测试通过后把唯一版本打包到 exports/
   verify-release                                核对当前文件与发布记录是否一致
 """
 import argparse
 import json
 import shlex
+import subprocess
 import sys
-import time
+import tempfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve()
 SKILL_DIR = SCRIPT.parents[1]   # skills/roundtable
 WORKSPACE = SCRIPT.parents[3]   # 智能体工作区根目录
 sys.path.insert(0, str(SCRIPT.parent))
+import runner  # noqa: E402
 import topic_selection as topic  # noqa: E402
-import run_state  # noqa: E402
 
 MODE_FILES = {m: f"skills/roundtable/engines/{m}/MODE.md" for m in topic.MODES}
 RUN_ROOTS = {"lite": "lite/runs", "plus": "plus/runs", "pro": "pro/debates"}
@@ -53,21 +54,13 @@ def runs(session_key=None):
                 data = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if not isinstance(data, dict) or (session_key and data.get("session_key") != session_key):
+            if session_key and data.get("session_key") != session_key:
                 continue
-            finished = run_state.finished(mode, d, data)
+            finished = bool(data.get("finished_at")) or data.get("status") in ("done", "failed", "cancelled") \
+                or (mode == "lite" and data.get("status") == "running" and not runner.pid(d)) \
+                or (mode == "pro" and (d / "final.md").is_file())
             out.append({"mode": mode, "path": f"{rel}/{d.name}", "finished": finished})
     return sorted(out, key=lambda r: r["path"].rsplit("/", 1)[1], reverse=True)
-
-
-def busy_runs():
-    """还在进行的场次。没有执行进程、两小时没有任何变化的，当作已经放弃。"""
-    def active(r):
-        run = WORKSPACE / r["path"]
-        # 状态是 running 又没被 finished 判为结束的 Lite，说明进程还活着；单次调用可以超过两小时。
-        lite_running = r["mode"] == "lite" and json.loads((run / "run.json").read_text(encoding="utf-8")).get("status") == "running"
-        return lite_running or run_state.runner_pid(run) or time.time() - (run / "run.json").stat().st_mtime < 7200
-    return [r["path"] for r in runs() if not r["finished"] and active(r)]
 
 
 def cmd_route(a):
@@ -118,27 +111,47 @@ def cmd_test(a):
 
 
 def cmd_update(a):
-    import update
-    busy = busy_runs()
-    if busy and not a.force:
-        print("有讨论还没结束，等它结束再更新（确认已不需要时加 --force）：" + "、".join(busy))
-        return 2
-    try:
-        print(update.update(WORKSPACE, a.branch, busy=lambda: [] if a.force else busy_runs()))
-    except update.UpdateError as exc:
-        print(f"没有更新：{exc}")
+    """在旁边的副本里测试新版本，通过才切换。本机改过的文件和没推送的提交，git 自己会拒绝覆盖。"""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(WORKSPACE), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    if not (WORKSPACE / ".git").exists():
+        print(f"{WORKSPACE} 不是用 git clone 装的，不能自动更新；改用克隆的方法见 README")
         return 1
+    try:
+        branch = git("branch", "--show-current")
+        git("fetch", "--quiet", "origin", a.branch or branch)
+        old, new = git("rev-parse", "--short", "HEAD"), git("rev-parse", "--short", "FETCH_HEAD")
+        if old == new and a.branch in (None, branch):
+            print(f"已是最新：{branch} {old}")
+            return 0
+        with tempfile.TemporaryDirectory(prefix="roundtable-update-") as trial:
+            git("worktree", "add", "--quiet", "--detach", trial, new)
+            try:
+                test = subprocess.run([sys.executable, "-I", "skills/roundtable/scripts/roundtable.py", "test"], cwd=trial, capture_output=True, text=True)
+            finally:
+                git("worktree", "remove", "--force", trial)
+        if test.returncode:
+            print(f"新版本 {new} 没有通过测试，继续使用 {old}：\n{(test.stdout + test.stderr).strip()[-1500:]}")
+            return 1
+        if a.branch:
+            git("switch", "--quiet", a.branch)
+        git("merge", "--quiet", "--ff-only", new)
+    except subprocess.CalledProcessError as exc:
+        print(f"没有更新：{exc.stderr.strip()}")
+        return 1
+    print(f"已更新 {old} → {new}，新版本测试通过。\n" + git("log", "--oneline", "--no-decorate", "-10", f"{old}..{new}"))
     return 0
 
 
 def cmd_release(a):
-    busy = busy_runs()
+    busy = [r["path"] for r in runs() if not r["finished"]]
     if busy and not a.force:
         print("还有未结束的场次，先等它们结束再发布（或加 --force）：" + "、".join(busy))
         return 2
     rel = _release()
     try:
-        print(rel.cmd_release(force=a.force, skip_tests=a.skip_tests))
+        print(rel.cmd_release(a.skip_tests))
     except rel.UsageError as exc:
         print(exc)
         return 2
@@ -164,7 +177,6 @@ def main(argv=None):
     sub.add_parser("test").set_defaults(func=cmd_test)
     s = sub.add_parser("update")
     s.add_argument("--branch", help="切换到这条分支；不写就跟随当前分支")
-    s.add_argument("--force", action="store_true", help="有未结束的场次也更新")
     s.set_defaults(func=cmd_update)
     s = sub.add_parser("release")
     s.add_argument("--force", action="store_true")

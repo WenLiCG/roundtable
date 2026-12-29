@@ -126,7 +126,7 @@ class Reliability(Base):
         self.assertIn(self.src,prompt); self.assertIn('0（不做外部检索）',prompt)
         tasks.cmd_failed(run,'VERIFY-1','cancelled','test')
         for seat in 'ABC': self.do_seat(run,seat)
-        self.assertNotIn('不能搜索，也没有检索员资料包',check.run_check(run)[1])
+        self.assertNotIn('不能自行检索，也没有检索员资料包',check.run_check(run)[1])
         self.assertIn('有依据的不需要外部检索',check.cmd_audit(run))
 
     def test_mixed_open_and_legacy_required_retrieval_disclosed(self):
@@ -134,7 +134,7 @@ class Reliability(Base):
             run=self.new_run(name=scope or 'legacy')
             if scope: tasks.cmd_material_scope(run,scope,'current API needed','current API')
             self.do_seat(run,'B')
-            self.assertIn('不能搜索，也没有检索员资料包',check.run_check(run)[1])
+            self.assertIn('不能自行检索，也没有检索员资料包',check.run_check(run)[1])
             with self.assertRaises(common.UsageError): tasks.cmd_material_scope(run,'local-complete','late')
 
     def test_skeleton_same_material_resume_new_material_generation(self):
@@ -146,8 +146,7 @@ class Reliability(Base):
         self.assertIn('未完成稿',common.read(os.path.join(run,self.attempt(run,'JUDGE')['task_file'])))
         tasks.cmd_dispatched(run,'JUDGE','anthropic/claude-opus-5-5','retry'); tasks.cmd_failed(run,'JUDGE','interrupted','stopped')
         self.append(os.path.join(run,'ledger.md'),'\nnew material\n'); judge.cmd_judge_input(run,sources=['E1'])
-        with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',{},retry=True,force=True)
-        tasks.cmd_task(run,'JUDGE',{'NEW_MATERIALS':'1'})
+        tasks.cmd_task(run,'JUDGE',{},retry=True)
         self.assertEqual(self.attempt(run,'JUDGE')['gen'],2)
         self.assertNotIn('未完成稿接着写',common.read(os.path.join(run,self.attempt(run,'JUDGE')['task_file'])))
 
@@ -227,12 +226,10 @@ class Reliability(Base):
     def test_accepted_judge_force_and_new_materials_never_resume(self):
         run=self.prepared(); self.judge_and_verdict(run)
         before=self.run_json(run)['tasks']['JUDGE']['attempts']
-        for opts in ({},{'NEW_MATERIALS':'1'}):
-            with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',opts,force=True)
+        with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',{},force=True)
         self.append(os.path.join(run,'ledger.md'),'\nchanged material\n')
         judge.cmd_judge_input(run,sources=['E1'])
-        for opts in ({},{'NEW_MATERIALS':'1'}):
-            with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',opts,force=True)
+        with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',{},force=True)
         self.assertEqual(self.run_json(run)['tasks']['JUDGE']['attempts'],before)
         tasks.cmd_task(run,'JUDGE',{},redo=True,reason='updated facts')
         a=self.attempt(run,'JUDGE'); self.assertEqual(a['gen'],2)
@@ -240,7 +237,6 @@ class Reliability(Base):
         tasks.cmd_dispatched(run,'JUDGE','anthropic/claude-opus-5-5','replacement')
         tasks.cmd_failed(run,'JUDGE','interrupted','partial')
         with self.assertRaises(common.UsageError): judge.compute_verdict(run,self.run_json(run))
-        with self.assertRaises(common.UsageError): tasks.cmd_task(run,'JUDGE',{'NEW_MATERIALS':'1'},force=True)
         tasks.cmd_task(run,'JUDGE',{},retry=True)
         self.assertEqual(self.attempt(run,'JUDGE')['gen'],2)
 

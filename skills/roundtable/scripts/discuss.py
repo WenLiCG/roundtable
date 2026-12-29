@@ -1,36 +1,33 @@
 #!/usr/bin/env python3
-"""通用执行脚本：不依赖宿主，跑完一场 Lite 或 Plus。
+"""通用执行脚本：不依赖宿主，跑 Lite、Plus 和 Pro 的场次。
 
 在任意目录运行：python3 -I <仓库>/skills/roundtable/scripts/discuss.py <命令>
 
   models  本机可选的型号
   config  查看或保存默认的模式、轮数和阵容；new 没写明的就用它
   new     建一场（只检查参数，不调用模型）
-  run     跑完一场；中断后再运行一次就是续跑，已通过的答案不重跑
-  stop    停止正在跑的一场，并打印接下来能用的命令；Lite 停下后不能续跑
-  close   不再等剩下的席位，按已有答案整理
-  cancel  放弃一场；正在跑就先停止
+  run     跑完一场 Lite 或 Plus
+  batch   Pro 用：跑一批任务。批与批之间要主持核验证据、写台账，流程见 engines/pro/MODE.md
+  stop    停止正在跑的一场
   status  查看进度
 
-run、close、cancel 要写场次目录，new 和 stop 会打印写全的命令。
-run 会一直运行到结束，宿主负责把它放到后台、结束时唤醒主持。
-派发、互审、验收和重试的规则都在 rt.py（Plus）和 rtl.py（Lite）里；这里只调用席位、存文件、推进下一步。
-席位怎么调用见 seats/。Pro 要逐条核验证据，暂不支持。
+run 和 batch 会一直运行到结束，宿主负责把它放到后台、结束时唤醒主持。
+停下或中断以后，再运行同一条命令就接着做，已通过的答案不重做。
+派发、互审、验收和重试的规则都在 rt.py（Plus）、rtl.py（Lite）和 mad/（Pro）里；这里只调用席位、存文件、推进下一步。
+席位怎么调用见 seats/，Pro 的派发见 pro.py。
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
-import fcntl
+import contextlib
+import io
 import json
 import os
-import re
 import secrets
 import shutil
 import signal
-import subprocess
 import sys
-import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -38,22 +35,20 @@ from zoneinfo import ZoneInfo
 
 SCRIPT = Path(__file__).resolve()
 SKILL_DIR, WORKSPACE = SCRIPT.parents[1], SCRIPT.parents[3]
-RT = SKILL_DIR / "engines/plus/scripts/rt.py"
-sys.path[:0] = [str(SCRIPT.parent), str(SKILL_DIR / "engines/lite/scripts")]
+sys.path[:0] = [str(SCRIPT.parent), str(SKILL_DIR / "engines/lite/scripts"), str(SKILL_DIR / "engines/plus/scripts")]
+import materials  # noqa: E402
+import pro  # noqa: E402
+import rt  # noqa: E402
 import rtl  # noqa: E402
+import runner  # noqa: E402
 import seats  # noqa: E402
 import topic_selection as topic  # noqa: E402
-from markdown_fences import fenced_lines  # noqa: E402
-from run_state import runner_pid  # noqa: E402
+from markdown_fences import promote, unwrap  # noqa: E402
 
 R1_TITLES = ("结论", "完整回答", "关键依据", "不确定与前提")
 TITLES = ("对其他答案的意见", "修改记录", *R1_TITLES, "仍存在的分歧")
-RETRY_PAUSE = 20  # 限流这类临时错误，隔一会儿再试才有用
-NAMES = {"plus": "Plus", "lite": "Lite"}
-
-
-class Stopped(Exception):
-    """用户要求停止；已收到的答案都已保存。"""
+NAMES = topic.MODE_NAMES
+RUNS = {"lite": "lite/runs", "plus": "plus/runs", "pro": "pro/debates"}
 
 
 def die(msg: str):
@@ -70,156 +65,104 @@ def load(run: Path) -> dict:
 
 
 def mode_of(run: Path) -> str:
-    mode = run.parent.parent.name
-    if mode not in NAMES or not (run / "run.json").is_file():
-        die(f"{run} 不是 Lite 或 Plus 的场次目录")
-    return mode
-
-
-def native(run: Path) -> bool:
-    """由 OpenClaw 会话主持的场次；本脚本不碰它们。"""
-    data = load(run)
-    return bool(data.get("session_key")) or (run.parent.parent.name == "plus" and data.get("delivery") != "text")
+    return run.parent.parent.name
 
 
 def all_runs() -> list[Path]:
-    found = [f.parent for m in NAMES for f in (WORKSPACE / m / "runs").glob("*/run.json") if not native(f.parent)]
-    return sorted(found, key=lambda r: r.name, reverse=True)
+    """所有场次，最近的在前。"""
+    return sorted((f.parent for folder in RUNS.values() for f in (WORKSPACE / folder).glob("*/run.json")), key=lambda r: r.name, reverse=True)
 
 
 def pick(arg: str | None) -> Path:
-    """没写目录时取正在跑的那一场。只有 stop 可以不写：其他命令猜错场次，会丢掉另一场讨论。"""
-    if arg is not None:
-        path = Path(arg)
-        run = (path if path.is_absolute() else WORKSPACE / path).resolve()
-        if mode_of(run) and native(run):
-            die("这一场由 OpenClaw 会话主持，请回到那个对话里操作")
+    """没写目录时取正在跑的那一场。"""
+    if arg:
+        run = (WORKSPACE / arg).resolve()
+        if mode_of(run) not in NAMES or not (run / "run.json").is_file():
+            die(f"{run} 不是场次目录")
         return run
-    found = [r for r in all_runs() if runner_pid(r)]
+    found = [r for r in all_runs() if runner.pid(r)]
     if len(found) != 1:
         die(f"正在跑的有 {len(found)} 场，请写明场次目录" if found else "没有正在跑的场次")
     return found[0]
 
 
-def options(run: Path) -> str:
-    """没有在跑时还能做什么。命令写全场次目录，照抄就不会动到别的场次。"""
-    data = load(run)
-    status, unfinished = data.get("status"), not data.get("finished_at")
-    rows = [st for rs in data["state"].values() for st in rs.values()]
-    lost = bool(rows) and all(st.get("status") == "failed" for st in rows)  # Plus 第 1 轮全员失败，每席都重试过了
-    answered = any(st.get("ok") or st.get("status") == "accepted" or
-                   st.get("status") == "dispatched" and (run / st["out"]).exists() for st in rows)  # 调用失败的也会登记成 dispatched
-    stopped_lite = status == "cancelled" and mode_of(run) == "lite"
-    choices = (("继续", "run", unfinished and not lost or status == "failed"),
-               ("按已有答案整理", "close", answered and (unfinished or stopped_lite)), ("放弃", "cancel", unfinished))
-    return "\n".join(f"{what}：python3 -I {SCRIPT} {cmd} {run}" for what, cmd, possible in choices if possible)
+def resume(run: Path) -> str:
+    return ("再运行一次同一条 batch 命令；不记得做到哪一步，就从最后完成的阶段接着做（MODE.md 第 4 节）" if mode_of(run) == "pro"
+            else f"python3 -I {SCRIPT} run {run}")
 
 
 # ---------- Plus：按 rt.py 的状态一步步推进 ----------
 
-def rt(*args, ok=(0,)) -> str:
-    proc = subprocess.run([sys.executable, "-I", str(RT), *map(str, args)], capture_output=True, text=True, cwd=WORKSPACE)
-    if proc.returncode not in ok:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
-    return proc.stdout
+def plus(*args) -> None:
+    """rt.py 的一条命令。它打印的提示是写给 OpenClaw 主持的，这里不显示。"""
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            rt.main([str(a) for a in args])
+        except SystemExit as exc:
+            if exc.code != rt.EXIT_PENDING:  # check 用这个退出码表示还有没通过的，接下来就处理
+                raise
 
 
 def tidy(text: str, end: str, n: int) -> str:
     """只修形式、不动内容：去掉包住整篇的代码围栏，认出写法不同的小节标题，补上结束标记。"""
-    text = text.strip()
-    whole = re.fullmatch(r"(`{3,}|~{3,})\w*\n(.*)\n\1", text, re.S)
-    if whole and re.search(r"(?m)^#+\s*结论", whole[2]):
-        text = whole[2]
-    lines = list(fenced_lines(text))
-    for title in TITLES if n > 1 else R1_TITLES:  # 第 1 轮没有互审小节，正文里同名的标题不能动
-        if any(not fenced and re.match(rf"##\s*{title}\s*[:：]?\s*$", line) for line, fenced in lines):
-            continue  # 已有规范标题；正文里同名的小标题不动
-        loose = re.compile(rf"\s*(?:#{{1,6}}\s*)?(?:\*\*)?{title}(?:\*\*)?\s*[:：]?\s*(?:\*\*)?\s*$")
-        for i, (line, fenced) in enumerate(lines):
-            if not fenced and loose.match(line):
-                lines[i] = (f"## {title}", False)
-                break
-    return "\n".join(line for line, _ in lines).rstrip() + f"\n\n{end}\n"
+    titles = TITLES if n > 1 else R1_TITLES  # 第 1 轮没有互审小节，正文里同名的标题不能动
+    return f"{promote(unwrap(text, titles), titles)}\n\n{end}\n"
 
 
-def call_seats(run: Path, n: int, errors: dict) -> None:
-    """并行调用本轮已渲染的席位；谁先回来就先存谁，中断时不丢已收到的答案。"""
-    data = load(run)
+def call_seats(run: Path, n: int) -> dict:
+    """并行调用本轮还没回答的席位，谁先回来就先存谁。返回各席的错误。"""
+    data, errors = load(run), {}
     todo = {s: st for s, st in data["state"][str(n)].items() if st["status"] == "rendered"}
-    if not todo:
-        return
-    guard = threading.Lock()  # rt.py 每次整份读写 run.json，登记必须排队
-    limit = int(data["hang_guard_seconds"]) or 172_800
-
-    def one(seat: str) -> None:
-        st = todo[seat]
-        prompt = (WORKSPACE / st["task"]).read_text(encoding="utf-8")
-        got = seats.ask(data["seats"][seat], prompt, limit)
-        if seats.stopped() and not got["ok"]:
-            return
-        with guard:
+    with cf.ThreadPoolExecutor(topic.MAX_SEATS) as pool:
+        jobs = {pool.submit(seats.ask, data["seats"][s], (WORKSPACE / st["task"]).read_text(encoding="utf-8"), data["hang_guard_seconds"]): s
+                for s, st in todo.items()}
+        for job in cf.as_completed(jobs):
+            seat, got = jobs[job], job.result()
             if got["ok"]:
-                (run / st["out"]).write_text(tidy(got["text"], f"<<<END {data['id']} {seat} R{n}>>>", n), encoding="utf-8")
+                (run / todo[seat]["out"]).write_text(tidy(got["text"], rt.end_marker(data, seat, n), n), encoding="utf-8")
             errors[seat] = got["error"]
-            rt("dispatched", run, n, f"{seat},{got['model'] or ''},")
-            say(f"第{n}轮 {seat}：{'已收到' if got['ok'] else '失败，' + str(got['error'])}（{got['seconds']} 秒）")
-
-    with cf.ThreadPoolExecutor(len(todo)) as pool:
-        for future in cf.as_completed([pool.submit(one, s) for s in todo]):
-            future.result()
-    if seats.stopped():
-        raise Stopped
+            plus("dispatched", run, n, f"{seat},{got['model'] or ''},")
+            say(f"第{n}轮 {seat}：{'已收到' if got['ok'] else '失败，' + got['error']}（{got['seconds']} 秒）")
+    return errors
 
 
 def play_plus(run: Path) -> None:
+    """调用失败或格式不合格都只重试一次；还不行就缺席，其他人继续。"""
     data = load(run)
     for n in range(1, data["rounds"] + 1):
-        state = load(run)["state"]
-        if str(n) not in state:
-            if n > 1 and sum(st["status"] == "accepted" for st in state[str(n - 1)].values()) < 2:
+        if str(n) not in data["state"]:
+            if n > 1 and len(rt.active_seats(data, n)) < 2:
                 say("只剩一席，不再互看")
                 break
-            rt("round", run, n)
-        errors: dict = {}
+            plus("round", run, n)
         while True:
-            call_seats(run, n, errors)
-            rt("check", run, n, ok=(0, 3))
-            open_seats = {s: st for s, st in load(run)["state"][str(n)].items() if st["status"] not in ("accepted", "failed")}
-            if not open_seats:
+            errors = call_seats(run, n)
+            plus("check", run, n)
+            data = load(run)
+            left = {s: st for s, st in data["state"][str(n)].items() if st["status"] not in ("accepted", "failed")}
+            if not left:
                 break
-            again = False
-            for seat, st in open_seats.items():
+            for seat, st in left.items():
                 why = errors.get(seat) or "；".join(st.get("problems") or ["没有完成"])
                 if st["attempt"] < 2:
                     say(f"第{n}轮 {seat}：{why}，重试一次")
-                    rt("round", run, n, "--retry", seat)
-                    again = True
+                    plus("round", run, n, "--retry", seat)
                 else:
-                    rt("failed", run, n, seat, "--reason", why)
-            if again:
-                pause()
-    rt("digest", run)
-
-
-def pause() -> None:
-    until = time.monotonic() + RETRY_PAUSE
-    while time.monotonic() < until and not seats.stopped():
-        time.sleep(0.2)
-    if seats.stopped():
-        raise Stopped
+                    plus("failed", run, n, seat, "--reason", why)
+    plus("digest", run)
 
 
 def plus_next(run: Path) -> str:
     return (f"整理材料：{run / 'digest-input.md'}\n各席终稿：{run}/r<最后一轮>/<席位>.md\n"
             f"请填写：{run / 'digest.md'}\n"
-            f"填完运行：python3 -I {RT} finish {run} --summary-only\n"
+            f"填完运行：python3 -I {rt.SCRIPT} finish {run} --summary-only\n"
             f"然后把 {run / 'reply.md'} 原样发给用户，并附上 {run / 'final.md'}")
 
 
 # ---------- Lite：rtl.py 自己会跑完 ----------
 
 def lite_summary(run: Path) -> str:
-    report = rtl.build_report(run, rtl.load_run(run))
+    report = rtl.build_report(run, load(run))
     (run / "summary.md").write_text(f"{report['summary']}\n\n{report['footer']}\n", encoding="utf-8")
     return f"请把 {run / 'summary.md'} 原样发给用户，并附上 {run / 'final.md'}"
 
@@ -227,41 +170,37 @@ def lite_summary(run: Path) -> str:
 # ---------- 保存的设置：各宿主的设置页和 new 都读这一份 ----------
 
 def roles() -> list[dict]:
-    """Plus 的六种分工，按席位排列；brief 就是写进任务里的原话。"""
-    lines = (SKILL_DIR / "engines/plus/templates/focus.md").read_text(encoding="utf-8").splitlines()
-    rows = [(seat, *text.split("：", 1)) for seat, sep, text in (line.partition("｜") for line in lines) if sep and seat in topic.SEAT_LETTERS]
+    """Plus 的六种分工；brief 就是写进任务里的原话。"""
+    rows = [(s, *rt.seat_focus(s).split("：", 1)) for s in topic.SEAT_LETTERS]
     return [{"seat": seat, "name": name, "brief": brief} for seat, name, brief in rows]
 
 
 def saved_config() -> dict | None:
-    """用户保存的 {mode, rounds, seats}；没保存过时返回 None。"""
+    """用户保存的 {mode, rounds, seats, roles}；没保存过，或存的内容已经用不了，返回 None。roles 是 Pro 的裁判和终稿复查，没指定的不写。"""
     value = topic.read_settings(WORKSPACE / "settings.json").get("discuss")
-    if value is None:
-        return None
     try:
-        if value["mode"] not in NAMES:
-            raise ValueError("模式只能是 plus 或 lite")
-        return {"mode": value["mode"], "rounds": value["rounds"], "seats": topic.validate(value["seats"], value["rounds"])}
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"保存的阵容无效，请重新保存：{exc}") from None
+        return {"mode": topic.validate_mode(value["mode"]), "rounds": value["rounds"], "seats": topic.validate(value["seats"], value["rounds"]),
+                "roles": topic.validate_roles(value.get("roles"))}
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def save_config(value: dict) -> None:
     path = WORKSPACE / "settings.local.json"
-    data = topic.read_settings(path)  # 保留文件里的其他设置；文件损坏时报错，不覆盖
-    tmp = path.with_name(f"settings.{os.getpid()}.local.json")
-    tmp.write_text(json.dumps({**data, "discuss": value}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    data = {**topic.read_settings(path), "discuss": value}  # 保留文件里的其他设置
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def wanted(a) -> dict:
-    """命令行写明的优先，没写的用保存的。--seat 只要写了，就是完整阵容。"""
-    base = {} if a.mode and a.rounds is not None and a.seat else saved_config()
-    if base is None:
+    """命令行写明的优先，没写的用保存的。--seat 只要写了，就是完整阵容；--judge、--review 写成空的，就改回自动。"""
+    base = saved_config() or {}
+    mode, rounds = a.mode or base.get("mode"), base.get("rounds") if a.rounds is None else a.rounds
+    models = a.seat or [f"{s}={m}" for s, m in base.get("seats", {}).items()]
+    if not mode or rounds is None or not models:
         die("还没有保存阵容，这次要写全 --mode、--rounds 和每个 --seat")
-    seats, rounds = topic.resolve({"seats": {}}, models=a.seat or [f"{s}={m}" for s, m in base["seats"].items()],
-                                  rounds=base["rounds"] if a.rounds is None else a.rounds)
-    return {"mode": a.mode or base["mode"], "rounds": rounds, "seats": seats}
+    chosen, rounds = topic.resolve({"seats": {}}, models=models, rounds=rounds)
+    given = {k: getattr(a, k) for k in topic.ROLE_LABELS if getattr(a, k) is not None}
+    return {"mode": mode, "rounds": rounds, "seats": chosen, "roles": topic.validate_roles({**base.get("roles", {}), **given})}
 
 
 # ---------- 命令 ----------
@@ -272,193 +211,123 @@ def cmd_models(a) -> None:
         print(json.dumps(groups, ensure_ascii=False, indent=1))
         return
     for g in groups:
-        print(f"{g['label']}" + (f"：不可用（{g['unavailable']}）" if g["unavailable"] else ""))
+        print(g["label"] + (f"：不可用（{g['unavailable']}）" if g["unavailable"] else ""))
         for m in g["models"]:
             print(f"  {m['id']}  {m['note']}")
 
 
 def cmd_config(a) -> None:
-    if a.mode or a.seat or a.rounds is not None:
+    if a.mode or a.seat or any(x is not None for x in (a.rounds, a.judge, a.review)):
         save_config(wanted(a))
-    try:
-        saved, problem = saved_config(), None
-    except ValueError as exc:
-        saved, problem = None, str(exc)
+    saved = saved_config()
     if a.json:
-        print(json.dumps({"saved": saved, "problem": problem, "roles": roles(), "min_seats": topic.MIN_SEATS,
-                          "max_rounds": topic.MAX_ROUNDS}, ensure_ascii=False, indent=1))
+        print(json.dumps({"saved": saved, "roles": roles(), "pro_roles": pro.seat_roles(), "min_seats": topic.MIN_SEATS, "max_rounds": topic.MAX_ROUNDS},
+                         ensure_ascii=False, indent=1))
     elif saved:
-        names = {r["seat"]: f" {r['name']}" for r in roles()} if saved["mode"] == "plus" else {}
-        say(f"{NAMES[saved['mode']]}，{saved['rounds']} 轮\n" + "\n".join(f"{s}{names.get(s, '')}：{m}" for s, m in saved["seats"].items()))
+        mode, own = saved["mode"], saved["roles"]
+        names = {r["seat"]: f" {r['name']}" for r in {"plus": roles, "pro": pro.seat_roles}.get(mode, list)()}
+        say(f"{NAMES[mode]}，{'最多 ' if mode == 'pro' else ''}{saved['rounds']} 轮")
+        say("\n".join(f"{s}{names.get(s, '')}：{m}" for s, m in saved["seats"].items()))
+        say(f"Pro 的裁判：{own.get('judge') or '自动，优先选没参加讨论的厂商'}\nPro 的终稿复查：{own.get('review') or '和裁判相同'}")
     else:
-        say(problem or "还没有保存阵容。")
+        say("还没有保存阵容。")
 
 
 def cmd_new(a) -> None:
     question = Path(a.question_file).read_text(encoding="utf-8").strip()
-    want = wanted(a)
-    mode, rounds, chosen = want["mode"], want["rounds"], want["seats"]
     if not question:
         die("问题是空的")
-    for model in chosen.values():
+    items, want = materials.load(a.material or []), wanted(a)
+    mode, rounds, chosen = want["mode"], want["rounds"], want["seats"]
+    extra = want["roles"] = pro.fill_roles(chosen, want["roles"]) if mode == "pro" else {}
+    for model in (*chosen.values(), *extra.values()):
         cli = model.partition("/")[0] if seats.handles(model) else "openclaw"
         if not shutil.which(cli):
             die(f"{model} 用不了：本机没有 {cli} 命令。型号写成「入口/型号」，可选的用 models 查看")
     settings = {**rtl.DEFAULTS, **topic.read_settings(WORKSPACE / mode / "settings.json"), "seats": chosen}
-    if mode == "lite":
-        run = rtl.new_run(question, settings, rounds)
+    now = datetime.now(ZoneInfo(settings["timezone"]))  # 三种模式用同一时区命名，场次才能按名字排先后
+    run = WORKSPACE / RUNS[mode] / f"{now:%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
+    if mode == "pro":
+        pro.create(run, question, want, items, now, a.type, a.deliverable, a.fixed, a.offline)
+        calls, after = pro.expected_calls(chosen, rounds, a.fixed, a.offline), pro.first_steps(run)
     else:
-        now = datetime.now(ZoneInfo(settings["timezone"]))  # 和 Lite 用同一时区命名，场次才能按名字排先后
-        run = WORKSPACE / "plus/runs" / f"{now:%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
-        rt("new", run, "--delivery", "text", "--rounds", rounds, "--seats", ",".join(chosen),
-           *[x for s, m in chosen.items() for x in ("--model", f"{s}={m}")])
-        (run / "question.md").write_text(f"# 问题\n\n{question}\n\n提问日期：{now:%Y-%m-%d}\n", encoding="utf-8")
-    calls = len(chosen) * rounds + (len(chosen) if mode == "lite" and settings["stance_check"] else 0)
-    say(f"已建 {NAMES[mode]} 场次：{'，'.join(f'{s} {m}' for s, m in chosen.items())}；{rounds} 轮，预计调用 {calls} 次（失败重试另计）\n"
-        f"场次目录：{run}\n开始：python3 -I {SCRIPT} run {run}")
+        if mode == "lite":
+            run = rtl.new_run(question, settings, rounds)
+        else:
+            plus("new", run, "--delivery", "text", "--rounds", rounds, "--seats", ",".join(chosen),
+                 *(x for s, m in chosen.items() for x in ("--model", f"{s}={m}")))
+            (run / "question.md").write_text(f"# 问题\n\n{question}\n\n提问日期：{now:%Y-%m-%d}\n", encoding="utf-8")
+        listed = "；".join(f"{path.stem} {name}" for path, name in materials.save(run, items))
+        if listed:  # 这里只列名字，报告里会照抄；原文由引擎接在每份任务的问题后面
+            with (run / "question.md").open("a", encoding="utf-8") as f:
+                f.write(f"\n附带材料：{listed}\n")
+        calls = len(chosen) * (rounds + (mode == "lite" and settings["stance_check"]))
+        after = f"开始：python3 -I {SCRIPT} run {run}"
+    say(f"已建 {NAMES[mode]} 场次：{'，'.join(f'{s} {m}' for s, m in chosen.items())}"
+        + (f"；裁判 {extra['judge']}" if extra else "") + (f"；终稿复查 {extra['review']}" if extra and a.deliverable else "")
+        + f"；{'最多 ' if extra and not a.fixed else ''}{rounds} 轮，预计调用 {calls} 次"
+        + f"（{'补充核验、' if extra else ''}{'终稿整理与复查、' if extra and a.deliverable else ''}失败重试另计）\n场次目录：{run}\n{after}")
 
 
 def cmd_run(a) -> None:
     run = pick(a.run)
-    mode = mode_of(run)
-    data = load(run)
-    if data.get("status") == "cancelled":
-        say(f"本场已停止或取消，不能续跑。\n{options(run)}".rstrip())
-        return
-    ended = data.get("finished_at") and data.get("status") != "failed"  # Lite 全员失败（例如断网）后可以再跑一次
-    if ended or (mode == "plus" and (run / "digest.md").exists()):
-        say("讨论已经跑完。\n" + (plus_next(run) if mode == "plus" else lite_summary(run)))
-        return
-    with (run / "runner.lock").open("a+", encoding="utf-8") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            die("这一场正在跑")
-        lock.truncate(0)
-        lock.write(str(os.getpid()))
-        lock.flush()
-
-        def on_stop(signum, frame):
-            rtl._stop_requested = True
-            seats.stop_all()
-
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, on_stop)
-        started = time.monotonic()
-        try:
-            if mode == "plus":
-                play_plus(run)
-                after = plus_next(run)
-            else:
-                status = rtl.run_all(run)["status"]
-                if status == "cancelled":
-                    raise Stopped
-                if status != "done":
-                    die("这一场正由另一个进程执行")
-                after = lite_summary(run)
-        except Stopped:
-            say(f"已停止。{'Lite 停下后不能续跑。' if mode == 'lite' else ''}\n{options(run)}")
-            sys.exit(130)
-        except RuntimeError as exc:
-            die(f"没能完成：{exc}\n{options(run)}")
-        finally:
-            lock.truncate(0)  # 只在持锁期间写着进程号，以后不会认错
-        say(f"完成，用时约 {max(1, round((time.monotonic() - started) / 60))} 分钟。\n{after}")
+    if mode_of(run) == "pro":
+        die("Pro 要一批一批地跑，批与批之间由主持核验证据：用 batch，流程见 engines/pro/MODE.md")
+    lite, started = mode_of(run) == "lite", time.monotonic()
+    with runner.running(run):
+        (rtl.run_all if lite else play_plus)(run)
+        say(f"完成，用时约 {max(1, round((time.monotonic() - started) / 60))} 分钟。\n{(lite_summary if lite else plus_next)(run)}")
 
 
-def halt(run: Path) -> bool:
-    """停掉正在跑的进程并等它退出；没有在跑时返回 False。"""
-    pid = runner_pid(run)
-    if not pid:
-        return False
-    os.kill(pid, signal.SIGTERM)
-    for _ in range(100):
-        if not runner_pid(run):
-            return True
-        time.sleep(0.2)
-    die("已发出停止请求，但进程还没退出；稍后再看 status")
+def cmd_batch(a) -> None:
+    run = pick(a.run)
+    if mode_of(run) != "pro":
+        die("batch 只用于 Pro；Lite 和 Plus 用 run")
+    with runner.running(run):
+        sys.exit(0 if pro.batch(run, a.tasks, a.set or [], say) else 1)
 
 
 def cmd_stop(a) -> None:
     run = pick(a.run)
-    if not halt(run):
+    pid = runner.pid(run)
+    if not pid:
         die("这一场没有在跑")
-    say(f"已停止：{run}\n{options(run)}")
+    os.kill(pid, signal.SIGTERM)
+    say(f"已停止，收到的答案都已保存：{run}\n要接着做：{resume(run)}")
 
 
-def cmd_cancel(a) -> None:
-    run = pick(a.run)
-    mode = mode_of(run)
-    halt(run)
-    if not load(run).get("finished_at"):
-        if mode == "lite":
-            rtl._cancel_run(run)
-        else:
-            rt("cancel", run)
-    say(f"已取消，不再继续；记录保留在 {run}")
-
-
-def cmd_close(a) -> None:
-    run = pick(a.run)
-    mode = mode_of(run)
-    if runner_pid(run):
-        die("这一场正在跑，先 stop")
-    if mode == "lite":
-        if not rtl.final_rounds(rtl.load_run(run)):
-            die("还没有任何完成的答案，没法整理")
-        rtl._cancel_run(run)  # 进程被强行结束时，状态还停在“进行中”；不改掉，报告会漏写缺席的席位
-        say(lite_summary(run))
-        return
-    if load(run).get("finished_at"):
-        die("这一场已经结束")
-    for n in load(run)["state"]:
-        rt("check", run, n, ok=(0, 3))  # 已收到、还没验收的答案先验收
-    state = load(run)["state"]
-    if not any(st["status"] == "accepted" for rows in state.values() for st in rows.values()):
-        die(f"还没有任何合格的答案，没法整理\n{options(run)}")  # 这时不登记失败，之后还能续跑
-    for n, rows in state.items():
-        for seat, st in rows.items():
-            if st["status"] not in ("accepted", "failed"):
-                rt("failed", run, n, seat, "--reason", "提前结束，没有等它完成")
-    rt("digest", run)
-    say(plus_next(run))
+def progress(run: Path, st: dict) -> str:
+    """一席在这一轮做到哪了：Lite 记 ok 和 finished_at，Plus 记 status。"""
+    if st.get("ok") or st.get("status") == "accepted":
+        return "通过"
+    if st.get("finished_at") or st.get("status") == "failed":
+        return "缺席"
+    return "已收到" if st.get("status") == "dispatched" and (run / st["out"]).is_file() else "还没有"
 
 
 def describe(run: Path) -> str:
-    data, mode, running = load(run), mode_of(run), runner_pid(run)
-    waiting = "进行中" if running else "没收到"
-    lines = [f"{NAMES[mode]} {run}：{'，'.join(f'{s} {m}' for s, m in data['seats'].items())}；共 {data['rounds']} 轮"]
-    for n in sorted(data["state"], key=int):
-        marks = []
-        for seat, st in data["state"][n].items():
-            if mode == "lite":
-                done = "通过" if st.get("ok") else "未完成" if st.get("finished_at") else waiting
-            else:
-                done = {"accepted": "通过", "failed": "未完成", "rendered": waiting}.get(st["status"], "待验收")
-            marks.append(f"{seat} {done}")
-        lines.append(f"  第{n}轮：" + "，".join(marks))
-    if data.get("stance"):
-        lines.append("  互相表态：" + "，".join(f"{s} {'完成' if st.get('done') else waiting}" for s, st in data["stance"].items()))
-    if running:
-        lines.append("  正在跑")
-    elif mode == "plus" and not data.get("finished_at") and (run / "digest.md").exists():
-        lines.append("  讨论已完成，等主持整理\n" + plus_next(run))
+    data, mode, report = load(run), mode_of(run), run / "final.md"
+    if mode == "pro":
+        lines = pro.describe(data)
     else:
-        how = {"cancelled": "停止或取消", "failed": "没能完成"}.get(data.get("status"), "已完成")
-        lines.append(f"  {f'已结束（{how}）' if data.get('finished_at') else '没有在跑'}\n{options(run)}".rstrip())
-    return "\n".join(lines)
+        lines = [f"{'，'.join(f'{s} {m}' for s, m in data['seats'].items())}；共 {data['rounds']} 轮"]
+        for n, rows in sorted(data["state"].items()):
+            lines.append(f"第{n}轮：" + "，".join(f"{s} {progress(run, st)}" for s, st in rows.items()))
+    # Plus 里缺席的不再试，首轮全缺席就没有能接着做的；Lite 会重试
+    nobody = mode == "plus" and {st["status"] for st in data["state"].get("1", {}).values()} == {"failed"}
+    lines.append("正在跑" if runner.pid(run) else f"已结束，报告：{report}" if report.is_file() else
+                 "已取消" if data.get("status") == "cancelled" else
+                 "没有一席完成，要重新开一场" if nobody else f"没有在跑。要接着做：{resume(run)}")
+    return f"{NAMES[mode]} {run}\n  " + "\n  ".join(lines)
 
 
 def cmd_status(a) -> None:
-    if a.run:
-        say(describe(pick(a.run)))
-        return
-    found = [r for r in all_runs() if runner_pid(r) or not load(r).get("finished_at")]
-    say("\n".join(describe(r) for r in found) if found else "没有未完成的场次。")
+    found = [pick(a.run)] if a.run else [r for i, r in enumerate(all_runs()) if i < 3 or runner.pid(r)]
+    say("\n".join(map(describe, found)) or "还没有开过圆桌。")
 
 
 def main(argv=None) -> None:
-    p = argparse.ArgumentParser(prog="discuss.py", description="跑完一场 Roundtable Lite 或 Plus")
+    p = argparse.ArgumentParser(prog="discuss.py", description="跑 Roundtable 的 Lite、Plus 和 Pro 场次")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("models", help="本机可选的型号")
     s.add_argument("--json", action="store_true")
@@ -466,23 +335,32 @@ def main(argv=None) -> None:
     for name, func, text in (("config", cmd_config, "查看或保存默认的模式、轮数和阵容"), ("new", cmd_new, "建一场；不调用模型")):
         s = sub.add_parser(name, help=text)
         s.add_argument("--mode", choices=tuple(NAMES))
-        s.add_argument("--rounds", type=int)
+        s.add_argument("--rounds", type=int, help="1–5。Pro 是上限，证据够了会提前裁决")
         s.add_argument("--seat", action="append", metavar="A=入口/型号", help="写了就是完整阵容，每位讨论者写一次")
+        s.add_argument("--judge", metavar="入口/型号", help="Pro 的裁判；写成空的就是自动选")
+        s.add_argument("--review", metavar="入口/型号", help="Pro 的终稿复查；写成空的就和裁判相同")
         s.set_defaults(func=func)
         if name == "new":
             s.add_argument("--question-file", required=True)
+            s.add_argument("--material", action="append", metavar="文件", help="用户给的材料，文本文件；可以写多次")
+            s.add_argument("--type", choices=pro.tasks.QTYPES, default="决策", help="Pro 的问题类型")
+            s.add_argument("--deliverable", action="store_true", help="Pro：要交付一份成品，例如文稿或方案")
+            s.add_argument("--fixed", action="store_true", help="Pro：跑满 --rounds 轮，不提前裁决")
+            s.add_argument("--offline", action="store_true", help="Pro：只分析所给的材料，不上网查证")
         else:
             s.add_argument("--json", action="store_true")
-    for name, func, text in (("run", cmd_run, "跑完或续跑一场"), ("stop", cmd_stop, "停止正在跑的一场"),
-                             ("close", cmd_close, "按已有答案整理"), ("cancel", cmd_cancel, "放弃一场"),
-                             ("status", cmd_status, "查看进度")):
+    for name, func, text in (("run", cmd_run, "跑完一场 Lite 或 Plus"), ("batch", cmd_batch, "Pro：跑一批任务"),
+                             ("stop", cmd_stop, "停止正在跑的一场"), ("status", cmd_status, "查看进度")):
         s = sub.add_parser(name, help=text)
         s.add_argument("run", nargs="?" if name in ("stop", "status") else None, help="场次目录")
         s.set_defaults(func=func)
+        if name == "batch":
+            s.add_argument("tasks", nargs="+", help="R0、R1…（整轮）、R0-B（一席）、HELPER-R1、VERIFY-1、FINAL-A、JUDGE、REVIEW")
+            s.add_argument("--set", action="append", metavar="KEY=VALUE", help="QUESTION、MATERIALS、DIRECTION、MODEL、LAST，含义见 scripted.md")
     a = p.parse_args(argv)
     try:
         a.func(a)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, pro.common.UsageError) as exc:
         die(str(exc))
 
 

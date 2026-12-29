@@ -1,8 +1,13 @@
-"""Hermes 里已登录、又没有独立 CLI 的模型，例如 Grok。型号写成 hermes/<provider>/<model>。"""
+"""Hermes 里已登录、又没有独立 CLI 的模型，例如 Grok。型号写成 hermes/<provider>/<model>。
+
+能不能打开网页，要看本机 Hermes 有没有配置网页读取（web.extract_backend）。按不能处理，配没配置都能用。
+"""
 import json
 from pathlib import Path
 
 from . import SeatError, events, quick, tail
+
+OPENS_PAGES = False
 
 # 只列常用的；其他 provider 和型号可以在表单里手动填写。
 MODELS = {"xai-oauth": (("grok-4.6", "Grok 4.6"), ("grok-4.5", "Grok 4.5"))}

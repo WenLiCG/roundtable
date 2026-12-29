@@ -4,8 +4,25 @@ import re
 from . import common
 
 
+def _quoted(quote, body):
+    """摘录的各段在快照里依次出现；和核对引文一样，放过大小写和格式记号的差别。"""
+    from . import quotes
+    for fold, demark, _ in quotes.LEVELS:
+        text, pos = quotes.normalize(body, fold, demark)[0], 0
+        parts = [quotes.normalize(x, fold, demark)[0] for x in quotes.ELLIPSIS_RE.split(quote) if x.strip()]
+        for part in parts:
+            pos = text.find(part, pos)
+            if pos < 0:
+                break
+            pos += len(part)
+        else:
+            if parts and all(parts):
+                return True
+    return False
+
+
 def coverage(run_dir, ledger):
-    from . import judge, quotes
+    from . import judge
     ev, claims = judge._ledger_rows(ledger)
     available = set()
     jdir = os.path.join(run_dir, 'judge-input', 'sources')
@@ -19,18 +36,8 @@ def coverage(run_dir, ledger):
             eid = match.group(1)
             # A locator is required, not merely an arbitrary nonempty file.
             loc = re.search(r'定位摘录：(.+)', head)
-            if loc:
-                parts = [quotes.normalize(x)[0] for x in quotes.ELLIPSIS_RE.split(loc.group(1)) if x.strip()]
-                normalized = quotes.normalize(body)[0]
-                cursor, matched = 0, bool(parts) and all(parts)
-                for part in parts:
-                    pos = normalized.find(part, cursor)
-                    if pos < 0:
-                        matched = False
-                        break
-                    cursor = pos + len(part)
-                if matched:
-                    available.add(eid)
+            if loc and _quoted(loc.group(1), body):
+                available.add(eid)
     grades = {}
     for eid, cells in ev.items():
         grade = next((c for c in cells if c.startswith('等级')), '')

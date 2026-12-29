@@ -33,11 +33,13 @@
 <form id="f">
   <p class="q" id="q"></p>
   <fieldset><legend>模式</legend><div class="pick">
-    <label><input type="radio" name="mode" value="plus" checked>Plus<small>匿名互审改稿，最后由 Hermes 整理分歧</small></label>
-    <label><input type="radio" name="mode" value="lite">Lite<small>更快，各方互相表态，脚本统计共识</small></label>
+    <label><input type="radio" name="mode" value="lite">Lite<small>最快，各方互相表态，脚本统计共识</small></label>
+    <label><input type="radio" name="mode" value="plus" checked>Plus<small>分角色，匿名互审改稿，Hermes 整理分歧</small></label>
+    <label><input type="radio" name="mode" value="pro">Pro<small>最慢，逐条核对出处，裁判按证据下结论</small></label>
   </div></fieldset>
-  <fieldset><legend>轮数（含第一轮独立作答）</legend><div class="pick" id="rounds"></div></fieldset>
+  <fieldset><legend id="turns">轮数（含第一轮独立作答）</legend><div class="pick" id="rounds"></div></fieldset>
   <fieldset><legend>参加的 AI（2–6 个）</legend><div id="seats"></div></fieldset>
+  <fieldset id="own" hidden><legend>裁判和终稿复查</legend></fieldset>
   <div class="end"><button type="button" id="go">开始讨论</button><span id="sum" aria-live="polite"></span></div>
   <p id="msg" role="status"></p>
   <p class="note" id="gaps"></p>
@@ -49,32 +51,39 @@ const OTHER = '手动填写…', form = $('f'), rows = [];
 $('q').textContent = '问题：' + DATA.question;
 for (let n = 1; n <= 5; n++) $('rounds').append(el('label', {}, el('input', { type: 'radio', name: 'rounds', value: n, checked: n === DATA.last.rounds }), String(n)));
 form.elements.mode.value = DATA.last.mode;
-DATA.roles.forEach(([seat, role]) => {
-  const pick = el('select', { ariaLabel: `席位 ${seat} 的型号` }, el('option', { value: '' }, '不参加'));
+// 一行：名字、型号下拉框，选“手动填写”时多一个输入框
+function row(box, name, title, blank, want = '') {
+  const pick = el('select', { ariaLabel: `${title}的型号` }, el('option', { value: '' }, blank));
   for (const g of DATA.groups) if (g.models.length) pick.append(el('optgroup', { label: g.label }, ...g.models.map(m => el('option', { value: m.id }, m.note))));
   pick.append(el('option', { value: OTHER }, OTHER));
-  const text = el('input', { className: 'text', hidden: true, placeholder: '入口/型号，例如 claude/claude-opus-5-6', ariaLabel: `席位 ${seat} 手动填写的型号` });
-  const name = el('span', {}, el('b', {}, seat), role), want = DATA.last.seats[seat] || '';
+  const text = el('input', { className: 'text', hidden: true, placeholder: '入口/型号，例如 claude/claude-opus-5-6', ariaLabel: `${title}手动填写的型号` });
   pick.value = want;
   if (want && pick.value !== want) { pick.value = OTHER; text.value = want; }
-  $('seats').append(el('div', { className: 'seat' }, name, pick, text));
-  rows.push({ seat, role, name, pick, text, get model() { return pick.value === OTHER ? text.value.trim() : pick.value; } });
-});
+  $(box).append(el('div', { className: 'seat' }, name, pick, text));
+  return { name, pick, text, get model() { return pick.value === OTHER ? text.value.trim() : pick.value; } };
+}
+for (const seat of 'ABCDEF') rows.push(Object.assign(row('seats', el('span', {}, el('b', {}, seat), ''), `席位 ${seat} `, '不参加', DATA.last.seats[seat]), { seat }));
+const own = { judge: row('own', el('span', {}, '裁判'), '裁判', '自动（优先选没参加讨论的厂商）', DATA.last.roles.judge),
+              review: row('own', el('span', {}, '终稿复查'), '终稿复查', '和裁判相同', DATA.last.roles.review) };
 const gaps = DATA.groups.filter(g => g.unavailable).map(g => `${g.label}：${g.unavailable}`);
 $('gaps').textContent = '问题会发给所选的 AI，用的是本机已登录的账号。' + (gaps.length ? '暂时不可用：' + gaps.join('；') + '。' : '');
 function state() {
-  const mode = form.elements.mode.value, rounds = +form.elements.rounds.value, on = rows.filter(r => r.pick.value);
-  const models = on.map(r => r.model);
-  const bad = models.find(m => !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/:-]+$/.test(m));
+  const mode = form.elements.mode.value, rounds = +form.elements.rounds.value, on = rows.filter(r => r.pick.value), n = on.length;
+  const models = on.map(r => r.model), extra = mode === 'pro' ? Object.entries(own).filter(([, r]) => r.pick.value) : [];
+  const bad = [...models, ...extra.map(([, r]) => r.model)].find(m => !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/:-]+$/.test(m));
   const error = on.length < 2 ? '至少选 2 个 AI' : bad !== undefined ? '手动填写的型号要写成 入口/型号' : new Set(models).size < on.length ? '同一个型号只能选一次' : '';
-  const calls = on.length * rounds + (mode === 'lite' ? on.length : 0);
-  const args = `--mode ${mode} --rounds ${rounds} ` + on.map(r => `--seat ${r.seat}=${r.model}`).join(' ') + ` --question-file ${DATA.file}`;
+  const once = models.filter(m => DATA.groups.some(g => m.startsWith(g.route + '/') && g.opens_pages === false)).length + 1; // 同 pro.py 的 expected_calls
+  const calls = mode === 'lite' ? n * rounds + n : mode === 'plus' ? n * rounds : rounds > 1 ? `${once + n}–${once + n * rounds}` : once + n;
+  const args = [`--mode ${mode} --rounds ${rounds}`, ...on.map(r => `--seat ${r.seat}=${r.model}`), ...extra.map(([k, r]) => `--${k} ${r.model}`), DATA.args].join(' ');
   return { mode, error, calls, text: '圆桌开始（按 roundtable 技能第 3 步）：' + args };
 }
 function draw() {
   const s = state();
-  for (const r of rows) { r.text.hidden = r.pick.value !== OTHER; r.name.lastChild.textContent = s.mode === 'plus' ? r.role : ''; }
-  $('sum').textContent = s.error || `预计调用 ${s.calls} 次，失败重试另计`;
+  for (const r of [...rows, ...Object.values(own)]) r.text.hidden = r.pick.value !== OTHER;
+  for (const r of rows) r.name.lastChild.textContent = (DATA.roles[s.mode] || {})[r.seat] || '';
+  $('own').hidden = s.mode !== 'pro';
+  $('turns').textContent = s.mode === 'pro' ? '最多几轮（含第一轮独立作答，证据够了会提前裁决）' : '轮数（含第一轮独立作答）';
+  $('sum').textContent = s.error || `预计调用 ${s.calls} 次，${s.mode === 'pro' ? '补充核验、失败重试和 Hermes 自己的用量另计' : '失败重试另计'}`;
   $('go').disabled = !!s.error;
 }
 form.addEventListener('input', draw);

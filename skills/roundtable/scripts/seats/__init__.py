@@ -1,9 +1,10 @@
-"""席位入口：给一段提示词，拿回正文和实际型号。各宿主、各模式共用。
+"""席位入口：给一段提示词，拿回正文和实际型号。各宿主、三种模式共用。
 
 型号写成「入口/型号」，第一段对应本目录的一个文件：codex、claude、agy、hermes；其余按 OpenClaw 的 provider/model 处理。
 接入新的 CLI：加一个 <入口>.py 并写进 ROUTES，提供两个函数：
-- call(model, prompt, run) → (正文, 实际型号)，失败时抛 SeatError。run(argv, stdin=…) 负责限时、停止和独立空目录；
+- call(model, prompt, run) → (正文, 实际型号)，失败时抛 SeatError。run(argv, stdin) 执行命令，工作目录是新建的空目录 run.cwd；
 - models() → [(型号, 说明)]，第一个是默认推荐；没安装或没登录时抛 SeatError。
+拿不到网页原文的入口（只能搜索，或工具只给转述），再写一行 OPENS_PAGES = False：Pro 会让它先列出链接，由脚本取回原文附给它。
 席位只能联网，不能读写本机文件、运行命令或使用连接器。这一条靠各 CLI 自己的开关保证，改参数后要重新实测。
 """
 from __future__ import annotations
@@ -24,9 +25,9 @@ ROUTES = {"codex": "GPT（Codex CLI）", "claude": "Claude（Claude Code）", "a
 # 或把请求发到别处。CLAUDECODE 是例外：从 Claude Code 里运行时带着它，再启动 claude 会被当成嵌套会话拒绝。
 DROP_ENV = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CLAUDECODE")
+LIST_SECONDS = 20  # 查一次登录或型号列表最多等多久；一家卡住，设置页还能列出其他几家
 
 _live: set = set()
-_stopped = False
 
 
 class SeatError(Exception):
@@ -41,106 +42,88 @@ def _module(name: str):
     return importlib.import_module(f"{__name__}.{name}")
 
 
+def opens_pages(model: str) -> bool:
+    """这一席能不能自己打开网页，读到原文。"""
+    return not handles(model) or getattr(_module(model.partition("/")[0]), "OPENS_PAGES", True)
+
+
 def _env() -> dict:
     return {k: v for k, v in os.environ.items() if k not in DROP_ENV and not k.startswith("CLAUDE_CODE_USE_")}
 
 
-def _kill(proc, sig) -> None:
+def _end(proc) -> None:
     try:
-        os.killpg(proc.pid, sig)  # 每次调用自成一个进程组，CLI 再起的子进程一并结束
-    except (ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGTERM)  # 每次调用自成一个进程组，CLI 再起的子进程一并结束
+    except ProcessLookupError:
         pass
 
 
-def stop_all() -> None:
-    """停止所有进行中的调用，之后也不再发起新的。"""
-    global _stopped
-    _stopped = True
-    for proc in list(_live):
-        _kill(proc, signal.SIGTERM)
-
-
-def stopped() -> bool:
-    return _stopped
+def exit_on_signal() -> None:
+    """收到停止信号，就结束进行中的调用并立即退出。回答都是随到随存的，不用收尾。"""
+    def stop(signum, frame):
+        for proc in list(_live):
+            _end(proc)
+        os._exit(130)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
 
 
 class Runner:
-    """交给适配器的执行器：限时、可停止，工作目录是每次新建的空目录。"""
+    """交给适配器执行命令：timeout 是秒数，0 表示不限。"""
 
-    def __init__(self, timeout: int, cwd: str):
+    def __init__(self, timeout: int, cwd: str | None = None):
         self.timeout, self.cwd = timeout, cwd
 
-    def __call__(self, argv, stdin=None, grace=0, env=None):
-        if _stopped:
-            raise SeatError("已停止")
+    def __call__(self, argv, stdin="", env=None):
         if not shutil.which(argv[0]):
             raise SeatError(f"找不到命令 {argv[0]}")
-        proc = subprocess.Popen(argv, cwd=self.cwd, env=env or _env(), text=True, encoding="utf-8", errors="replace",
-                                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        _live.add(proc)
-        if _stopped:  # 停止请求恰好落在检查和启动之间
-            _kill(proc, signal.SIGTERM)
-        try:
-            out, err = proc.communicate(stdin, timeout=self.timeout + grace)
-        except subprocess.TimeoutExpired:
-            raise SeatError(f"{self.timeout} 秒内没有结束") from None
-        finally:
-            if proc.returncode is None:  # 没有正常收完。主进程可能已经退出，只是它的子进程还占着输出，也要结束
-                _kill(proc, signal.SIGKILL)
-                try:
-                    proc.communicate(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass  # 有后代脱离了进程组，还占着输出；不等它
-            _live.discard(proc)
-        if _stopped:
-            raise SeatError("已停止")
+        with subprocess.Popen(argv, cwd=self.cwd, env=env or _env(), text=True, encoding="utf-8", errors="replace",
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
+            _live.add(proc)
+            try:
+                out, err = proc.communicate(stdin, timeout=self.timeout or None)
+            except subprocess.TimeoutExpired:
+                _end(proc)
+                raise SeatError(f"{self.timeout} 秒内没有结束") from None
+            finally:
+                _live.discard(proc)
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
 def ask(model: str, prompt: str, timeout: int) -> dict:
-    """调用一次，返回 {ok, text, model, seconds, error}；失败写在 error 里，不抛异常。"""
+    """调用一次，返回 {ok, text, model, seconds, error}。出什么错都写在 error 里，只算这一席没完成。"""
     started = time.monotonic()
-    result = {"ok": False, "text": "", "model": None, "error": None}
+    name, _, rest = model.partition("/") if handles(model) else ("openclaw", "", model)
+    text = actual = error = None
     try:
-        name, _, rest = model.partition("/") if handles(model) else ("openclaw", "", model)
         with tempfile.TemporaryDirectory(prefix="roundtable-seat-") as cwd:
             text, actual = _module(name).call(rest, prompt, Runner(timeout, cwd))
         if not (text or "").strip():
             raise SeatError("回复为空")
-        result.update(ok=True, text=text.strip(), model=(f"{name}/{actual}" if name in ROUTES else actual) if actual else None)
-    except SeatError as exc:
-        result["error"] = " ".join(str(exc).split())[:300]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        result["error"] = f"{model} 的返回无法解析：{type(exc).__name__} {exc}"[:300]
-    result["seconds"] = round(time.monotonic() - started)
-    return result
+    except Exception as exc:
+        error = " ".join(str(exc).split())[:300] or type(exc).__name__
+    return {"ok": not error, "text": "" if error else text.strip(), "error": error, "seconds": round(time.monotonic() - started),
+            "model": f"{name}/{actual}" if actual and name in ROUTES else actual}
 
 
 def catalog() -> list[dict]:
     """本机可选的型号，按入口分组；不可用的入口写明原因。只查登录和列表，不调用模型。"""
     def group(name: str) -> dict:
+        rows = reason = None
         try:
             if not shutil.which(name):
                 raise SeatError("未安装")
-            rows, reason = [{"id": f"{name}/{m}", "note": note} for m, note in _module(name).models()], None
-        except (SeatError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            rows, reason = [], str(exc) or type(exc).__name__
-        return {"route": name, "label": ROUTES[name], "models": rows, "unavailable": reason}
+            rows = [{"id": f"{name}/{m}", "note": note} for m, note in _module(name).models()]
+        except Exception as exc:
+            reason = str(exc) or type(exc).__name__
+        return {"route": name, "label": ROUTES[name], "models": rows or [], "unavailable": reason, "opens_pages": opens_pages(f"{name}/")}
     with cf.ThreadPoolExecutor(len(ROUTES)) as pool:  # 每家要等一两秒，一起查
-        try:
-            return list(pool.map(group, ROUTES))
-        except KeyboardInterrupt:  # 按了 Ctrl-C，就不用等卡住的那家到点
-            stop_all()
-            raise
-
-
-LIST_SECONDS = 20  # 查一次登录或型号列表最多等多久。每家最多查两次，合计要明显小于设置页的 60 秒
+        return list(pool.map(group, ROUTES))
 
 
 def quick(argv):
-    """登录与型号查询用的短命令：在当前目录运行，超时就连同它的子进程一起结束。"""
-    return Runner(LIST_SECONDS, None)(argv)
+    """登录与型号查询用的短命令，在当前目录运行。"""
+    return Runner(LIST_SECONDS)(argv)
 
 
 def events(proc):

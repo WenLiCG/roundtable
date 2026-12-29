@@ -17,7 +17,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from mad import check, common, judge, quotes, release, tasks  # noqa: E402
+from mad import check, common, judge, quotes, tasks  # noqa: E402
 
 SETTINGS = {
     "language": "zh-CN", "lead_model": "openai/gpt-6.1-sol",
@@ -27,7 +27,7 @@ SETTINGS = {
         "max_debate_rounds": 2, "max_judge_returns": 1,
         "retrieval_limits": {"A": {"R0": 15, "debate": 8}, "B": {"R0": 15, "debate": 8},
                              "C": {"R0": 10, "debate": 6}, "helper": {"R0": 12, "debate": 6}},
-        "time_limits": {"run_deadline_minutes": None, "hang_guard_seconds": 1800},
+        "time_limits": {"hang_guard_seconds": 1800},
         "search": {"native": {"anthropic/claude-sonnet-5-5": True, "openai/gpt-6.1-sol": False,
                               "deepseek/deepseek-flash": False}, "helper_model": "anthropic/claude-sonnet-5-5"},
     },
@@ -320,51 +320,19 @@ class QuoteMatching(Base):
 
 
 class EvidenceParsing(Base):
-    def md(self, rows):
-        path = os.path.join(self.tmp, "seat.md")
-        self.write(path, "## 证据清单\n" + "\n".join(rows) + "\n")
-        return path
-
     def run_dir(self):
         d = os.path.join(self.tmp, "debates", "20261027-1300-q")
         os.makedirs(d, exist_ok=True)
         return d
 
     def results(self, path):
-        rows, errors = quotes.rows_from_markdown(path) if path.endswith(".md") else quotes.rows_from_jsonl(path)
+        rows, errors = quotes.rows_from_jsonl(path)
         return quotes.check_rows(rows, self.run_dir(), [self.src_dir], (), os.path.join(self.tmp, "c")), errors
 
     def jsonl(self, url, quote="alpha beta"):
         path = os.path.join(self.tmp, "A.evidence.jsonl")
         self.write(path, self.evidence("A", url=url, quote=quote))
         return path
-
-    def test_pipe_inside_quote_kept(self):
-        self.write(self.src, "原文 alpha|omega 结束")
-        res, _ = self.results(self.md([f"- A-E1｜标题｜{self.src}｜出处｜官方文档｜\"alpha|omega\""]))
-        self.assertEqual(res[0][1], "✓")
-
-    def test_fabricated_quote_beside_real_one_not_pass(self):
-        res, _ = self.results(self.md([f"- A-E2｜标题｜{self.src}｜出处｜官方文档｜\"FABRICATED claim\" \"alpha beta\""]))
-        self.assertNotEqual(res[0][1], "✓")
-
-    def test_design_word_in_title_does_not_exempt(self):
-        res, _ = self.results(self.md(["- A-E1｜系统设计文档｜（无）｜出处｜官方文档｜\"alpha beta\""]))
-        self.assertEqual(res[0][1], "!")
-
-    def test_calc_type_exempt(self):
-        res, _ = self.results(self.md(["- A-E1｜换算｜（无）｜出处｜计算｜15×60"]))
-        self.assertEqual(res[0][1], "—")
-
-    def test_same_as_previous_uses_immediate_previous(self):
-        res, _ = self.results(self.md([f"- A-E1｜标题｜{self.src}｜出处｜官方文档｜\"alpha beta\"",
-                                       "- A-E2｜标题｜broken-link｜出处｜官方文档｜\"alpha beta\"",
-                                       "- A-E3｜标题｜同上｜出处｜官方文档｜\"alpha beta\""]))
-        self.assertEqual([r[1] for r in res], ["✓", "!", "!"])
-
-    def test_malformed_row_reported(self):
-        _, errors = self.results(self.md(["- A-E5｜只有两栏"]))
-        self.assertEqual(len(errors), 1)
 
     def test_jsonl_bad_line_reported(self):
         path = os.path.join(self.tmp, "A.evidence.jsonl")
@@ -445,6 +413,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = gzip.compress(("exacttruth " * 50).encode())
         elif self.path == "/big":
             body, ctype = b"z" * 5000, "text/plain"
+        elif self.path == "/crlf":
+            body = "第一行\r\n第二行\r第三行".encode()
         elif self.path == "/stray":
             body = "Café 超时设置为 0 表示不限".encode("utf-8") + b"\xff\xfe stray"
         else:
@@ -516,6 +486,14 @@ class Network(Base):
     def test_cache_hit_reported(self):
         self.fetch("/text")
         self.assertIn("缓存（抓取于", self.fetch("/text").note)
+
+    def test_page_with_carriage_returns_is_cached_too(self):
+        self.assertEqual(self.fetch("/crlf").text, "第一行\n第二行\n第三行")
+        self.assertIn("缓存（抓取于", self.fetch("/crlf").note)
+
+    def test_malformed_address_is_a_failed_fetch(self):
+        with self.assertRaises(quotes.FetchError):
+            quotes.fetch_url("https://a.example.com](https://a.example.com)", os.path.join(self.tmp, "cache"))
 
     def test_forged_cache_in_run_dir_ignored(self):
         run = self.new_run()
@@ -760,59 +738,38 @@ class Workflow(Base):
         self.assertEqual(self.run_json(run)["settings"]["max_debate_rounds"], 1)
         self.assertIn("2 → 1", common.read(os.path.join(run, "log.md")))
 
-    def test_cancel_run_stops_dispatch_and_ignores_late_results(self):
-        import subprocess
-        run = self.new_run()
-        self.do_seat(run, "A", accept=False)
-        tasks.cmd_task(run, "R0-B", {})
-        stale = self.run_json(run)
-        cmd = [sys.executable, "-I", os.path.join(HERE, "..", "debate.py"), "cancel", run, "--reason", "用户停止"]
-        for _ in range(2):
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-        data = self.run_json(run)
-        self.assertEqual(data["status"], "cancelled")
-        self.assertTrue(data["finished_at"])
-        self.assertIn("用户停止", tasks.cmd_status(run))
-        self.assertFalse(tasks.pending_tasks(data))
-        self.assertEqual(self.attempt(run, "R0-A")["child_run_id"], "rid-R0-A-1")
-        with self.assertRaises(common.UsageError):
-            tasks.cmd_accept(run, "R0-A")
-        self.assertFalse(os.path.exists(os.path.join(run, "r0/A.md")))
-        with self.assertRaises(common.UsageError):
-            tasks.cmd_task(run, "R0-C", {}, force=True)
-        with self.assertRaises(common.UsageError):
-            common.save_run(run, stale)
-        self.assertEqual(self.run_json(run), data)
-
-    def test_no_cancellation_or_reinitialization_of_a_terminal_run(self):
-        run = self.new_run()
-        self.write(os.path.join(run, "final.md"), "完成")
-        with self.assertRaises(common.UsageError):
-            tasks.cmd_cancel(run)
-        other = self.new_run(name="cancel-before-force")
-        tasks.cmd_cancel(other)
-        before = common.read(os.path.join(other, "log.md"))
-        with self.assertRaises(common.UsageError):
-            tasks.cmd_init(other, "决策", False, force=True)
-        self.assertEqual(common.read(os.path.join(other, "log.md")), before)
-
-    def test_cancel_after_verdict_does_not_reveal_private_mapping(self):
-        run = self.new_run()
-        self.prep(run)
-        self.judge_and_verdict(run)
-        tasks.cmd_cancel(run)
-        path = os.path.join(run, "log.md")
-        before = common.read(path)
-        with self.assertRaises(common.UsageError):
-            judge.cmd_reveal(run)
-        self.assertEqual(common.read(path), before)
-        self.assertFalse(self.run_json(run)["mapping_revealed"])
-
     def test_fixed_round_change_cannot_exceed_total_limit(self):
         run = self.new_run(rounds=2)
         with self.assertRaises(common.UsageError):
             tasks.cmd_max_rounds(run, 5, "六轮超限")
+
+    def test_a_cancelled_run_refuses_everything_but_status(self):
+        import debate
+        run = self.new_run()
+        self.assertEqual(debate.main(["cancel", run, "--reason", "用户停止"]), 0)
+        self.assertEqual(debate.main(["task", run, "R0-A"]), 2)
+        self.assertFalse(self.run_json(run)["tasks"])
+        self.assertIn("用户停止", tasks.cmd_status(run))
+
+    def test_commands_on_one_run_take_turns(self):
+        import subprocess
+        run = self.new_run()
+        with common.run_lock(run):
+            job = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "..", "debate.py"), "stage", run, "并行", "完成"], stdout=subprocess.DEVNULL)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                job.wait(1)
+        self.assertEqual(job.wait(), 0)
+        self.assertEqual(self.run_json(run)["stages"][-1]["name"], "并行")
+
+    def test_unreadable_evidence_is_neither_accepted_nor_overwritten(self):
+        run = self.new_run()
+        self.do_seat(run, "A", accept=False)
+        path = os.path.join(run, self.attempt(run, "R0-A")["files"]["r0/A.evidence.jsonl"])
+        with open(path, "wb") as f:
+            f.write(b"\xff")
+        self.assertEqual(tasks.cmd_accept(run, "R0-A")[0], 3)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"\xff")
 
     def test_unknown_receipt_allows_one_retry(self):
         run = self.new_run()
@@ -959,6 +916,21 @@ class Workflow(Base):
 
 
 class JudgeAndCheck(Base):
+    def test_deliverable_in_folders_is_reviewed_and_checked(self):
+        def merge(run, flat=self.merge):
+            flat(run)
+            os.makedirs(os.path.join(run, "deliverable/src"))
+            os.rename(os.path.join(run, "deliverable/out.md"), os.path.join(run, "deliverable/src/app.py"))
+            self.write(os.path.join(run, "deliverable/src/__init__.py"), "")
+        self.merge = merge
+        run = self.full_run(deliverable=True)
+        self.assertClean(run)
+        self.assertRegex(common.read(os.path.join(run, "tasks/REVIEW.a1.md")), r"deliverable/src/__init__\.py；\S+deliverable/src/app\.py")
+        for name in (".env", ".git/HEAD", "node_modules/x/index.js", "src/__pycache__/app.pyc"):
+            self.write(os.path.join(run, "deliverable", name), "x")
+        self.assertEqual(len(tasks.deliverable_files(run)), 2)
+        self.assertClean(run)  # 复查后多出来的缓存不算改动
+
     def test_full_run_clean(self):
         self.assertClean(self.full_run())
 
@@ -1121,6 +1093,9 @@ class JudgeAndCheck(Base):
         self.assertEqual(v["status_max"], "只能条件式推荐")
         self.assertTrue(v["caps"])
         self.assertEqual(self.checked(run)[2], [])
+        data = common.load_run(run)
+        data["tasks"]["JUDGE"]["attempts"][-1]["resolved"] = "未报告"  # 宿主说不出实际型号，按请求的算
+        self.assertEqual(judge.compute_verdict(run, data)["caps"], v["caps"])
 
     def test_other_vendor_choice_not_capped(self):
         run = self.full_run(chosen_seat="B")
@@ -1329,67 +1304,6 @@ class JudgeAndCheck(Base):
         with self.assertRaises(common.UsageError):
             judge.cmd_reveal(run)
 
-    def test_reveal_state_write_failure_keeps_mapping_private(self):
-        run = self.new_run()
-        self.prep(run)
-        self.judge_and_verdict(run)
-        log = os.path.join(run, "log.md")
-        before = common.read(log)
-        mapping = self.mapping(run)
-        with mock.patch.object(common, "save_locked", side_effect=OSError("run.json")):
-            with self.assertRaises(OSError):
-                judge.cmd_reveal(run)
-        self.assertEqual(common.read(log), before)
-        self.assertFalse(self.run_json(run)["mapping_revealed"])
-        self.assertEqual(self.mapping(run), mapping)
-
-    def test_reveal_log_write_failure_allows_retry_but_not_new_materials(self):
-        run = self.new_run()
-        self.prep(run)
-        self.judge_and_verdict(run)
-        log = os.path.join(run, "log.md")
-        before = common.read(log)
-        mapping = self.mapping(run)
-        write = common.write_atomic
-
-        def fail_log(path, text):
-            if path == log:
-                raise OSError("log.md")
-            write(path, text)
-
-        with mock.patch.object(common, "write_atomic", fail_log):
-            with self.assertRaises(OSError):
-                judge.cmd_reveal(run)
-        self.assertEqual(common.read(log), before)
-        state = self.run_json(run)
-        self.assertTrue(state["mapping_revealed"])
-        self.assertEqual(state["mapping"], mapping)
-        with self.assertRaisesRegex(common.UsageError, "匿名映射已公开"):
-            judge.cmd_judge_input(run, reshuffle=True)
-        judge.cmd_reveal(run)
-        section = common.section(common.read(log), "匿名映射")
-        for seat, option in mapping.items():
-            self.assertIn(f"方案{option} = 席位 {seat}", section)
-        self.assertFalse(os.path.exists(judge.host_map_path(state["run_id"])))
-
-    def test_revealed_mapping_survives_stale_saves(self):
-        run = self.new_run()
-        self.prep(run)
-        self.judge_and_verdict(run)
-        stale = self.run_json(run)
-        judge.cmd_reveal(run)
-        revealed = self.run_json(run)
-        for snapshot in (stale, {**revealed, "mapping": {}}):
-            with self.assertRaises(common.UsageError):
-                common.save_run(run, snapshot)
-        # An unreadable run.json is not a new run.
-        with mock.patch.object(common, "read", return_value=None):
-            with self.assertRaises(common.UsageError):
-                common.save_run(run, stale)
-        self.assertEqual(self.run_json(run), revealed)
-        with self.assertRaisesRegex(common.UsageError, "匿名映射已公开"):
-            judge.cmd_judge_input(run)
-
     def test_review_redo_after_not_deliverable(self):
         run = self.new_run(True)
         self.prep(run)
@@ -1427,7 +1341,13 @@ class JudgeAndCheck(Base):
         judge.cmd_fix(run, "M1", "rejected", reason="原文不支持")
         self.ledger(run, extra=["E4"])
         judge.cmd_judge_input(run)
-        self.assertEqual(self.do_judge(run, "B", judge_return=True)[0], 0)
+        self.assertEqual(self.do_judge(run, "B", judge_return=True, must_fix=[{"id": "M1", "kind": "事实", "text": "补上来源", "evidence": ["E1"]}])[0], 0)
+        judge.cmd_verdict(run)
+        state = lambda: tuple(self.run_json(run)["fixes"]["M1"][k] for k in ("text", "status", "reason"))
+        self.assertEqual(state(), ("补上来源", "pending", ""))  # 又从 M1 编起，说的是另一件事
+        judge.cmd_fix(run, "M1", "done")
+        judge.cmd_verdict(run)
+        self.assertEqual(state()[1], "done")
 
     def test_mapping_copy_in_run_dir_fails(self):
         run = self.full_run()
@@ -1503,27 +1423,6 @@ class JudgeAndCheck(Base):
         code, msg = judge.cmd_judge_input(run)
         self.assertEqual(code, 0, msg)
         self.assertEqual(len(self.run_json(run)["judge_input"]["seats"]), 2)
-
-
-class Legacy(Base):
-    def test_legacy_run_marked(self):
-        d = os.path.join(self.tmp, "debates", "20261020-0000-old")
-        self.write(os.path.join(d, "problem.md"), "## 原始问题\nx\n")
-        code, text, f = check.run_check(d)
-        self.assertIn("旧格式", text)
-
-    def test_legacy_mapping_file_fails(self):
-        d = os.path.join(self.tmp, "debates", "20261020-0000-old")
-        self.write(os.path.join(d, "problem.md"), "## 原始问题\nx\n")
-        self.write(os.path.join(d, "judge-mapping.json"), "{}")
-        code, text, f = check.run_check(d)
-        self.assertIn("judge-mapping.json", text)
-
-
-class Release(Base):
-    def test_banner_detection(self):
-        self.assertTrue(release.has_maintenance_banner("# x\n\n> **维护中（2026-10-27）**：……\n"))
-        self.assertFalse(release.has_maintenance_banner("# x\n\n正文提到维护中的做法\n"))
 
 
 if __name__ == "__main__":

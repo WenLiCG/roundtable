@@ -8,15 +8,10 @@ from fastapi import APIRouter, HTTPException
 
 router = APIRouter()
 DISCUSS = Path(__file__).resolve().parents[4] / "skills/roundtable/scripts/discuss.py"
-WAIT = 60  # 秒；页面和网关也只等这么久
 
 
 def discuss(*args):
-    try:
-        proc = subprocess.run([sys.executable, "-I", str(DISCUSS), *args, "--json"], capture_output=True, encoding="utf-8",
-                              timeout=WAIT, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        raise HTTPException(504, "等待超时，请重试") from None
+    proc = subprocess.run([sys.executable, "-I", str(DISCUSS), *args, "--json"], capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL)
     if proc.returncode:
         raise HTTPException(422, proc.stderr.strip()[-500:].removeprefix("错误："))
     return json.loads(proc.stdout)
@@ -35,8 +30,5 @@ def read_config():
 @router.post("/config")
 def write_config(body: dict):
     """只改 body 里写了的项，其余沿用已保存的。"""
-    seats = body.get("seats", {})
-    if not isinstance(seats, dict) or "seats" in body and not seats:
-        raise HTTPException(422, "没有选讨论者")
-    return discuss("config", *(f"--{name}={body[name]}" for name in ("mode", "rounds") if name in body),
-                   *(f"--seat={seat}={model}" for seat, model in seats.items()))
+    seats = body.pop("seats", {})
+    return discuss("config", *(f"--{name}={value}" for name, value in body.items()), *(f"--seat={seat}={model}" for seat, model in seats.items()))

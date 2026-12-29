@@ -1,14 +1,19 @@
-"""Claude：Claude Code CLI，走 claude.ai 登录。"""
+"""Claude：Claude Code CLI，走 claude.ai 登录。
+
+它的 WebFetch 由一个小模型读网页，只返回转述，引文最多 125 个字符（2.1.358 的程序里写明）。所以这一席拿不到能逐字摘录的原文。
+"""
 import json
 import re
 
 from . import SeatError, events, quick, tail
 
+OPENS_PAGES = False
+
 WEB = "WebSearch,WebFetch"
 # CLI 不提供型号列表；出了新型号在这里加一行，表单里也可以手动填写。
 MODELS = (("claude-sonnet-5-6", "Claude Sonnet 5.6"), ("claude-opus-5-6", "Claude Opus 5.6（更费额度）"),
           ("claude-fable-5-2", "Claude Fable 5.2（更费额度）"), ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
-          ("claude-opus-5-5", "Claude Opus 5.5"))
+          ("claude-opus-5-5", "Claude Opus 5.5"), ("claude-haiku-4-5", "Claude Haiku 4.5（最省额度）"))
 
 
 def call(model, prompt, run):

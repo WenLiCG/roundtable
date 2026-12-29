@@ -1,8 +1,8 @@
-"""Lite 和 Plus 共用的顶层 Markdown 围栏与标题处理。"""
+"""三种模式共用的顶层 Markdown 围栏与标题处理。"""
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)")
 _H2 = re.compile(r"^##(?!#)\s*(.+?)\s*[:：]?\s*$")
@@ -40,6 +40,26 @@ def split_sections(text: str, *, titles: tuple[str, ...] | None = None) -> dict[
         if current is not None and (sections[current] or line.strip()):
             sections[current].append(line)
     return {name: "\n".join(lines).rstrip() for name, lines in sections.items()}
+
+
+def unwrap(text: str, titles: Iterable[str]) -> str:
+    """去掉包住整篇的代码围栏；里面没有规定的小节标题，就是正文本来的代码块，不动。"""
+    text = text.strip()
+    whole = re.fullmatch(r"(`{3,}|~{3,})\w*\n(.*)\n\1", text, re.S)
+    named = whole and re.search(rf"(?m)^#+\s*(?:{'|'.join(map(re.escape, titles)) or '(?!)'})", whole[2])
+    return whole[2] if named else text
+
+
+def promote(text: str, titles: Iterable[str]) -> str:
+    """认出写法不同的小节标题（少了井号、加了粗、多了冒号），改成规定的二级标题；正文不动。"""
+    lines = list(fenced_lines(text))
+    for title in titles:
+        exact = rf"##\s*{title}\s*[:：]?\s*$"  # 先找二级标题：正文里同名的小标题不动
+        loose = rf"\s*(?:#{{1,6}}\s*)?(?:\*\*)?{title}(?:\*\*)?\s*[:：]?\s*(?:\*\*)?\s*$"
+        found = [i for form in (exact, loose) for i, (line, fenced) in enumerate(lines) if not fenced and re.match(form, line)]
+        if found:
+            lines[found[0]] = (f"## {title}", False)
+    return "\n".join(line for line, _ in lines).rstrip()
 
 
 def demote(text: str) -> str:
